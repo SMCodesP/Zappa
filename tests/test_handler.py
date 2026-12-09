@@ -1,7 +1,15 @@
+import io
+import os
+import shutil
+import sys
+import tarfile
 import unittest
+import uuid
+from types import SimpleNamespace
 from typing import Any, Tuple
 
-from mock import Mock
+from botocore.exceptions import ClientError
+from mock import Mock, patch
 
 from zappa.handler import LambdaHandler
 from zappa.utilities import merge_headers
@@ -52,6 +60,17 @@ class TestZappa(unittest.TestCase):
         LambdaHandler._LambdaHandler__instance = None
         LambdaHandler.settings = None
         LambdaHandler.settings_name = None
+
+    def test_run_function_runs_once_when_the_function_raises_type_error(self):
+        calls = []
+
+        def scheduled(event=None, context=None):
+            calls.append(event)
+            return None + 1
+
+        with self.assertRaises(TypeError):
+            LambdaHandler.run_function(scheduled, "e", "c")
+        self.assertEqual(calls, ["e"])
 
     def test_run_function(self):
         self.assertIsNone(LambdaHandler.run_function(no_args, "e", "c"))
@@ -167,6 +186,42 @@ class TestZappa(unittest.TestCase):
             "httpMethod": "GET",
             "stageVariables": {},
             "path": "/return/request/url",
+        }
+        response = lh.handler(event, None)
+
+        self.assertEqual(response["statusCode"], 200)
+        self.assertEqual(
+            response["body"],
+            "https://example.com/return/request/url?multi=value&multi=qs",
+        )
+
+    def test_wsgi_script_name_on_v2_event_with_multi_value_querystring(self):
+        """
+        API Gateway payload format 2.0 has no multiValueQueryStringParameters
+        and collapses repeats into a comma-joined queryStringParameters value.
+        The application must still see the repeated parameters.
+        https://github.com/zappa/Zappa/issues/1472
+        """
+        lh = LambdaHandler("tests.test_wsgi_script_name_settings")
+
+        event = {
+            "version": "2.0",
+            "routeKey": "$default",
+            "rawPath": "/return/request/url",
+            "rawQueryString": "multi=value&multi=qs",
+            # This is the lossy value API Gateway v2 actually sends alongside it.
+            "queryStringParameters": {"multi": "value,qs"},
+            "headers": {
+                "host": "example.com",
+            },
+            "requestContext": {
+                "http": {
+                    "method": "GET",
+                    "path": "/return/request/url",
+                },
+            },
+            "isBase64Encoded": False,
+            "body": "",
         }
         response = lh.handler(event, None)
 
@@ -768,3 +823,259 @@ class TestZappa(unittest.TestCase):
         # The full URL should NOT contain /dev/ prefix
         self.assertNotIn("/dev/debug/wsgi/environ", response["body"])
 
+    def test_wsgi_v2_custom_domain_no_double_stage(self):
+        """
+        Test that API Gateway v2 with a custom domain mapping doesn't double the
+        stage in URLs (#1409). When a custom domain maps to a stage, API Gateway
+        strips the stage from rawPath, so SCRIPT_NAME should be empty.
+        """
+        lh = LambdaHandler("tests.test_wsgi_script_name_settings")
+
+        event = {
+            "version": "2.0",
+            "routeKey": "$default",
+            "rawPath": "/return/request/url",  # Custom domain: stage already stripped
+            "rawQueryString": "",
+            "headers": {
+                "host": "api.example.com",
+            },
+            "requestContext": {
+                "http": {
+                    "method": "GET",
+                    "path": "/return/request/url",
+                },
+                "stage": "dev",  # Stage is still present in requestContext
+                "domainName": "api.example.com",
+            },
+            "isBase64Encoded": False,
+            "body": "",
+        }
+        response = lh.handler(event, None)
+
+        self.assertEqual(response["statusCode"], 200)
+        # With custom domain, stage is NOT in rawPath, so SCRIPT_NAME should be empty
+        # and the URL should NOT contain /dev prefix
+        self.assertEqual(
+            response["body"],
+            "https://api.example.com/return/request/url",
+        )
+
+    def test_wsgi_v2_custom_domain_route_sharing_stage_prefix(self):
+        """
+        Test that a custom-domain route whose top path segment merely shares a
+        leading substring with the stage name (stage "dev" + path "/devices/...")
+        is not mistaken for direct API Gateway access (#1409). The stage must be
+        matched on a path-segment boundary, not a bare string prefix.
+        """
+        lh = LambdaHandler("tests.test_wsgi_script_name_settings")
+
+        event = {
+            "version": "2.0",
+            "routeKey": "$default",
+            "rawPath": "/devices/list",  # Custom domain: stage stripped; starts with "/dev"
+            "rawQueryString": "",
+            "headers": {
+                "host": "api.example.com",
+            },
+            "requestContext": {
+                "http": {
+                    "method": "GET",
+                    "path": "/devices/list",
+                },
+                "stage": "dev",
+                "domainName": "api.example.com",
+            },
+            "isBase64Encoded": False,
+            "body": "",
+        }
+        response = lh.handler(event, None)
+
+        self.assertEqual(response["statusCode"], 200)
+        # The "/dev" stage must NOT be stripped from "/devices/list".
+        self.assertEqual(
+            response["body"],
+            "https://api.example.com/devices/list",
+        )
+
+    def test_handler_calls_multiple_functions_for_same_arn(self):
+        """Multiple handlers registered for the same SNS ARN should all be invoked."""
+        LambdaHandler._LambdaHandler__instance = None
+        LambdaHandler.settings = None
+        LambdaHandler.settings_name = None
+
+        lh = LambdaHandler("test_settings")
+
+        # Two handlers for the same ARN; patched so the shared settings module is restored
+        mapping = {
+            "arn:aws:sns:1": ["test_settings.aws_sns_event", "test_settings.aws_s3_event"],
+        }
+
+        event = {
+            "Records": [
+                {
+                    "Sns": {
+                        "Message": "Hello from SNS!",
+                        "TopicArn": "arn:aws:sns:1",
+                    },
+                }
+            ],
+        }
+
+        with patch.object(lh.settings, "AWS_EVENT_MAPPING", mapping):
+            result = lh.handler(event, None)
+        # The last handler's result is returned
+        self.assertIsNotNone(result)
+
+    def test_handler_backward_compat_string_event_mapping(self):
+        """Old-format string values in AWS_EVENT_MAPPING should still work."""
+        LambdaHandler._LambdaHandler__instance = None
+        LambdaHandler.settings = None
+        LambdaHandler.settings_name = None
+
+        lh = LambdaHandler("test_settings")
+
+        # Old string format; patched so the shared settings module is restored
+        mapping = {
+            "arn:aws:sns:1": "test_settings.aws_sns_event",
+        }
+
+        event = {
+            "Records": [
+                {
+                    "Sns": {
+                        "Message": "Hello from SNS!",
+                        "TopicArn": "arn:aws:sns:1",
+                    },
+                }
+            ],
+        }
+
+        with patch.object(lh.settings, "AWS_EVENT_MAPPING", mapping):
+            result = lh.handler(event, None)
+        self.assertEqual(result, "AWS SNS EVENT")
+
+    def test_keep_warm_scheduled_event_without_handler_module(self):
+        """
+        Keep-warm EventBridge rules encode handler.keep_warm_callback.
+        LambdaHandler construction already loaded the app, so this must
+        not import a top-level handler module (#1469).
+        """
+        lh = LambdaHandler("tests.test_wsgi_script_name_settings")
+        event = {
+            "account": "123456789012",
+            "region": "us-east-1",
+            "detail": {},
+            "detail-type": "Scheduled Event",
+            "source": "aws.events",
+            "version": "0",
+            "time": "2026-08-18T18:04:39Z",
+            "id": "c6c1bea9-5846-4008-9947-57c1c5fb03d5",
+            "resources": ["arn:aws:events:us-east-1:123456789012:rule/myapp-prod-zappa-keep-warm-handler.keep_warm_callback"],
+        }
+
+        response = lh.handler(event, None)
+
+        self.assertIsNone(response)
+
+    def _slim_handler_with_get_error(self, code):
+        # Bypass the LambdaHandler singleton; only settings and session are used here
+        lh = object.__new__(LambdaHandler)
+        lh.settings = SimpleNamespace(PROJECT_NAME=f"missing-archive-{uuid.uuid4().hex}", API_STAGE="dev")
+        lh.session = Mock()
+        error = ClientError({"Error": {"Code": code, "Message": "error"}}, "GetObject")
+        lh.session.resource.return_value.Object.return_value.get.side_effect = error
+        return lh
+
+    def test_load_remote_project_archive_missing(self):
+        lh = self._slim_handler_with_get_error("NoSuchKey")
+        with self.assertRaises(RuntimeError) as cm:
+            lh.load_remote_project_archive("s3://bucket/dev_proj_current_project.tar.gz")
+        message = str(cm.exception)
+        self.assertIn("s3://bucket/dev_proj_current_project.tar.gz", message)
+        self.assertIn("zappa update dev", message)
+        self.assertIsInstance(cm.exception.__cause__, ClientError)
+
+    def test_load_remote_project_archive_other_error(self):
+        lh = self._slim_handler_with_get_error("AccessDenied")
+        with self.assertRaises(ClientError):
+            lh.load_remote_project_archive("s3://bucket/dev_proj_current_project.tar.gz")
+
+    def test_scheduled_event_invokes_target_function(self):
+        """User-configured scheduled events still import and run the target."""
+        lh = LambdaHandler("tests.test_wsgi_script_name_settings")
+        event = {
+            "detail-type": "Scheduled Event",
+            "source": "aws.events",
+            "resources": ["arn:aws:events:us-east-1:123456789012:rule/myapp-prod-tests.test_app.schedule_me"],
+        }
+
+        response = lh.handler(event, None)
+
+        self.assertEqual(response, "Hello!")
+
+    def test_failed_setup_loads_again_on_next_invocation(self):
+        """
+        A cold start whose project download fails must not leave a handler with
+        no app: the next invocation loads again.
+        """
+        with patch.object(LambdaHandler, "load_remote_project_archive", side_effect=[IOError("read failed"), True]) as load:
+            with self.assertRaises(IOError):
+                LambdaHandler("tests.test_slim_handler_settings")
+            self.assertIsNone(LambdaHandler._LambdaHandler__instance.settings)
+
+            lh = LambdaHandler("tests.test_slim_handler_settings")
+
+        self.assertEqual(load.call_count, 2)
+        self.assertIsNotNone(lh.wsgi_app)
+
+    def _project_archive(self):
+        archive = io.BytesIO()
+        with tarfile.open(fileobj=archive, mode="w:gz") as t:
+            content = b"VALUE = 1\n" * 10000
+            info = tarfile.TarInfo("project_module.py")
+            info.size = len(content)
+            t.addfile(info, io.BytesIO(content))
+        return archive.getvalue()
+
+    def _load_archive(self, archive_bytes):
+        lh = LambdaHandler.__new__(LambdaHandler)
+        lh.settings = Mock(PROJECT_NAME="test_slim_handler_project")
+        lh.session = Mock()
+        lh.session.resource.return_value.Object.return_value.get.return_value = {"Body": io.BytesIO(archive_bytes)}
+        project_folder = "/tmp/test_slim_handler_project"
+        cwd, path = os.getcwd(), list(sys.path)
+        # Cleanups run last first: leave the folder before removing it.
+        self.addCleanup(shutil.rmtree, project_folder, True)
+        self.addCleanup(setattr, sys, "path", path)
+        self.addCleanup(os.chdir, cwd)
+        return lh, project_folder
+
+    def test_failed_archive_download_leaves_no_project_folder(self):
+        archive = self._project_archive()
+        lh, project_folder = self._load_archive(archive[: len(archive) // 2])
+
+        with self.assertRaises((tarfile.TarError, EOFError, OSError)):
+            lh.load_remote_project_archive("s3://lmbda/test_slim_handler_project.tar.gz")
+
+        self.assertFalse(os.path.isdir(project_folder))
+        self.assertFalse(os.path.exists(f"{project_folder}.partial"))
+
+    def test_archive_download_replaces_partial_folder_of_killed_attempt(self):
+        lh, project_folder = self._load_archive(self._project_archive())
+        partial_folder = f"{project_folder}.partial"
+        self.addCleanup(shutil.rmtree, partial_folder, True)
+        os.makedirs(partial_folder)
+        with open(os.path.join(partial_folder, "stale_module.py"), "w") as stale:
+            stale.write("VALUE = 0\n")
+
+        lh.load_remote_project_archive("s3://lmbda/test_slim_handler_project.tar.gz")
+
+        self.assertEqual(os.listdir(project_folder), ["project_module.py"])
+        self.assertFalse(os.path.exists(partial_folder))
+
+    def test_archive_download_extracts_project_folder(self):
+        lh, project_folder = self._load_archive(self._project_archive())
+
+        lh.load_remote_project_archive("s3://lmbda/test_slim_handler_project.tar.gz")
+
+        self.assertTrue(os.path.isfile(os.path.join(project_folder, "project_module.py")))

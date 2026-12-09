@@ -127,6 +127,15 @@ ZIP_EXCLUDES = [
 # the Lambda.
 # See: https://github.com/Miserlou/Zappa/pull/1730
 ALB_LAMBDA_ALIAS = "current-alb-version"
+# SnapStart snapshots are only usable when a function is invoked via a
+# published version or alias (never $LATEST), so Zappa maintains this alias
+# and repoints it to each new version once its snapshot is confirmed ready.
+SNAPSTART_LAMBDA_ALIAS = "snapstart"
+# Provisioned concurrency likewise can only be configured on a published
+# version or alias, and initializing it takes time. Zappa maintains this
+# alias, repointing it to each new version only once its provisioned
+# concurrency is confirmed ready.
+PROVISIONED_CONCURRENCY_LAMBDA_ALIAS = "provisioned-concurrency"
 X86_ARCHITECTURE = "x86_64"
 ARM_ARCHITECTURE = "arm64"
 VALID_ARCHITECTURES = (X86_ARCHITECTURE, ARM_ARCHITECTURE)
@@ -503,8 +512,10 @@ class Zappa:
         # Calling this function in some environments without this can cause.. funkiness.
         import pip  # noqa: 547
 
-        if not venv:
-            venv = self.get_current_venv()
+        current_venv = venv or self.get_current_venv()
+        # Without a virtualenv (`--no_venv`), package the running interpreter's environment.
+        # Related: https://github.com/zappa/Zappa/issues/850
+        venv = current_venv or Path(sys.prefix)
 
         build_time = str(int(time.time()))
         cwd = Path.cwd()
@@ -560,7 +571,10 @@ class Zappa:
             # Slim handler does not take the project files.
             if minify:
                 # Related: https://github.com/Miserlou/Zappa/issues/744
-                excludes: list[str] = ZIP_EXCLUDES + exclude + [split_venv[-1]]  # type: ignore
+                # The interpreter environment (e.g. `/usr/local`) is excluded by name only when it is inside the project.
+                # Otherwise a project folder with the same name (`local`) would be left out of the package.
+                venv_excludes = [split_venv[-1]] if current_venv or cwd in venv.parents else []
+                excludes: list[str] = ZIP_EXCLUDES + exclude + venv_excludes  # type: ignore
                 copytree(
                     cwd,
                     temp_project_path,
@@ -571,8 +585,12 @@ class Zappa:
             else:
                 copytree(cwd, temp_project_path, metadata=False, symlinks=False)
             for glob_path in exclude_glob:
-                exclude_glob_path = temp_project_path / glob_path
-                for path in exclude_glob_path.glob("*"):
+                # Patterns must be relative because they're resolved against
+                # temp_project_path — absolute paths can't match the temp copy.
+                if Path(glob_path).is_absolute():
+                    logger.warning(f"exclude_glob: skipping absolute pattern '{glob_path}' (use relative patterns)")
+                    continue
+                for path in temp_project_path.glob(glob_path):
                     if path.exists() and path.is_file():
                         path.unlink()
                     elif path.exists() and path.is_dir():
@@ -673,8 +691,12 @@ class Zappa:
 
         # Cleanup
         for glob_path in exclude_glob:
-            exclude_glob_path = temp_project_path / glob_path
-            for path in exclude_glob_path.glob("*"):
+            # Patterns must be relative because they're resolved against
+            # temp_project_path — absolute paths can't match the temp copy.
+            if Path(glob_path).is_absolute():
+                logger.warning(f"exclude_glob: skipping absolute pattern '{glob_path}' (use relative patterns)")
+                continue
+            for path in temp_project_path.glob(glob_path):
                 if path.exists() and path.is_file():
                     path.unlink()
                 elif path.exists() and path.is_dir():
@@ -927,7 +949,15 @@ class Zappa:
         """
         try:
             self.s3_client.head_bucket(Bucket=bucket_name)
-        except botocore.exceptions.ClientError:
+        except botocore.exceptions.ClientError as e:
+            error_code = int(e.response.get("Error", {}).get("Code", 0))
+            if error_code == 403:
+                raise EnvironmentError(
+                    f"Access denied for S3 bucket '{bucket_name}'. " "Check that your IAM role has s3:ListBucket permission."
+                ) from e
+            if error_code != 404:
+                raise
+
             # This is really stupid S3 quirk. Technically, us-east-1 one has no S3,
             # it's actually "US Standard", or something.
             # More here: https://github.com/boto/boto3/issues/125
@@ -1191,6 +1221,7 @@ class Zappa:
         use_alb=False,
         layers=None,
         concurrency=None,
+        provisioned_concurrency=None,
         docker_image_uri=None,
     ):
         """
@@ -1252,6 +1283,13 @@ class Zappa:
         resource_arn = response["FunctionArn"]
         version = response["Version"]
 
+        # SnapStart snapshots are created asynchronously after a version is
+        # published, and provisioned concurrency can't be configured on a
+        # version until it's active. Any alias we create below must not
+        # point at this version until it's confirmed ready.
+        if (snap_start and snap_start != "None") or provisioned_concurrency is not None:
+            self.wait_until_lambda_function_version_is_active(function_name, version)
+
         # If we're using an ALB, let's create an alias mapped to the newly
         # created function. This allows clean, no downtime association when
         # using application load balancers as an event source.
@@ -1262,6 +1300,32 @@ class Zappa:
                 FunctionName=resource_arn,
                 FunctionVersion=version,
                 Name=ALB_LAMBDA_ALIAS,
+            )
+
+        # Maintain a dedicated alias for SnapStart-invoking callers (e.g. API
+        # Gateway), so they never target $LATEST, which SnapStart can't
+        # snapshot.
+        if snap_start and snap_start != "None":
+            self.lambda_client.create_alias(
+                FunctionName=resource_arn,
+                FunctionVersion=version,
+                Name=SNAPSTART_LAMBDA_ALIAS,
+            )
+
+        # Maintain a dedicated alias for provisioned-concurrency-invoking
+        # callers, only pointed at this version once its provisioned
+        # concurrency has finished initializing.
+        if provisioned_concurrency is not None:
+            self.lambda_client.put_provisioned_concurrency_config(
+                FunctionName=resource_arn,
+                Qualifier=version,
+                ProvisionedConcurrentExecutions=provisioned_concurrency,
+            )
+            self.wait_until_lambda_function_provisioned_concurrency_is_ready(function_name, version)
+            self.lambda_client.create_alias(
+                FunctionName=resource_arn,
+                FunctionVersion=version,
+                Name=PROVISIONED_CONCURRENCY_LAMBDA_ALIAS,
             )
 
         if self.tags:
@@ -1288,6 +1352,7 @@ class Zappa:
         num_revisions=None,
         concurrency=None,
         docker_image_uri=None,
+        snap_start=None,
     ):
         """
         Given a bucket and key (or a local path) of a valid Lambda-zip,
@@ -1309,29 +1374,13 @@ class Zappa:
         resource_arn = response["FunctionArn"]
         version = response["Version"]
 
-        # If the lambda has an ALB alias, let's update the alias
-        # to point to the newest version of the function. We have to use a GET
-        # here, as there's no HEAD-esque call to retrieve metadata about a
-        # function alias.
+        # If SnapStart is enabled, update_lambda_configuration will publish
+        # and validate the final version before moving the ALB alias. The
+        # code-only version returned here is not the version ALB should use.
         # Related: https://github.com/Miserlou/Zappa/pull/1730
         #          https://github.com/Miserlou/Zappa/issues/1823
-        try:
-            response = self.lambda_client.get_alias(
-                FunctionName=function_name,
-                Name=ALB_LAMBDA_ALIAS,
-            )
-            alias_exists = True
-        except botocore.exceptions.ClientError as e:  # pragma: no cover
-            if "ResourceNotFoundException" not in e.response["Error"]["Code"]:
-                raise e
-            alias_exists = False
-
-        if alias_exists:
-            self.lambda_client.update_alias(
-                FunctionName=function_name,
-                FunctionVersion=version,
-                Name=ALB_LAMBDA_ALIAS,
-            )
+        if not snap_start or snap_start == "None":
+            self.migrate_lambda_alias(function_name, ALB_LAMBDA_ALIAS, version, create_if_missing=False)
 
         if concurrency is not None:
             self.lambda_client.put_function_concurrency(
@@ -1358,8 +1407,16 @@ class Zappa:
             minor_version = self.get_minor_version(function_name)
             if minor_version in versions_in_lambda:  # an alias points at it: not a revision, and AWS refuses to delete it
                 versions_in_lambda.remove(minor_version)
-            # Delete older revisions if their number exceeds the specified limit
-            for version in versions_in_lambda[::-1][num_revisions:]:
+            versions_to_delete = versions_in_lambda[::-1][num_revisions:]
+            if versions_to_delete:
+                logger.info(
+                    "Pruning %d Lambda function version(s) for %s (retaining latest %d): %s",
+                    len(versions_to_delete),
+                    function_name,
+                    num_revisions,
+                    ", ".join(versions_to_delete),
+                )
+            for version in versions_to_delete:
                 self.lambda_client.delete_function(FunctionName=function_name, Qualifier=version)
 
         self.wait_until_lambda_function_is_updated(function_name)
@@ -1383,6 +1440,7 @@ class Zappa:
         aws_kms_key_arn=None,
         layers=None,
         snap_start=None,
+        provisioned_concurrency=None,
         wait=True,
     ):
         """
@@ -1448,6 +1506,58 @@ class Zappa:
         if self.tags:
             self.lambda_client.tag_resource(Resource=resource_arn, Tags=self.tags)
 
+        # SnapStart only creates snapshots for versions published AFTER it's
+        # enabled, and provisioned concurrency can only be configured on a
+        # published version. Either way, the code is published before the
+        # config is updated, so we must publish an additional version here
+        # to capture the new config (UpdateFunctionConfiguration has no
+        # Publish parameter of its own).
+        needs_extra_publish = (snap_start and snap_start != "None") or provisioned_concurrency is not None
+        if needs_extra_publish:
+            self.wait_until_lambda_function_is_updated(function_name)
+            logger.info("Publishing new version to capture updated configuration..")
+            publish_response = self.lambda_client.publish_version(FunctionName=function_name)
+            version = publish_response["Version"]
+
+            # SnapStart snapshots/provisioned concurrency are both configured
+            # asynchronously after a version is published. Wait for this
+            # version to become active before repointing any alias at it, so
+            # callers never hit a version that isn't ready yet.
+            self.wait_until_lambda_function_version_is_active(function_name, version)
+
+            # Update ALB alias to point to the new version if it exists
+            self.migrate_lambda_alias(function_name, ALB_LAMBDA_ALIAS, version, create_if_missing=False)
+
+            if snap_start and snap_start != "None":
+                # Migrate the SnapStart alias to the new version, creating it
+                # first if it doesn't exist yet (e.g. SnapStart was just
+                # enabled on a function Zappa had already deployed).
+                self.migrate_lambda_alias(function_name, SNAPSTART_LAMBDA_ALIAS, version, create_if_missing=True)
+
+            if provisioned_concurrency is not None:
+                self.lambda_client.put_provisioned_concurrency_config(
+                    FunctionName=function_name,
+                    Qualifier=version,
+                    ProvisionedConcurrentExecutions=provisioned_concurrency,
+                )
+                self.wait_until_lambda_function_provisioned_concurrency_is_ready(function_name, version)
+                # Migrate the provisioned-concurrency alias to the new
+                # version, creating it first if it doesn't exist yet, then
+                # clean up the old version's provisioned concurrency so
+                # nobody keeps paying for capacity nothing routes to.
+                old_version = self.migrate_lambda_alias(
+                    function_name, PROVISIONED_CONCURRENCY_LAMBDA_ALIAS, version, create_if_missing=True
+                )
+                if old_version is not None and old_version != version:
+                    try:
+                        self.lambda_client.delete_provisioned_concurrency_config(
+                            FunctionName=function_name,
+                            Qualifier=old_version,
+                        )
+                    except botocore.exceptions.ClientError as e:
+                        if "ResourceNotFoundException" not in e.response["Error"]["Code"]:
+                            raise e
+
         return resource_arn
 
     def invoke_lambda_function(
@@ -1476,7 +1586,9 @@ class Zappa:
 
         return self.lambda_client.invoke(**invoke_kwargs)
 
-    def rollback_lambda_function_version(self, function_name, versions_back=1, publish=True):
+    def rollback_lambda_function_version(
+        self, function_name, versions_back=1, publish=True, snap_start=None, provisioned_concurrency=None
+    ):
         """
         Rollback the lambda function code 'versions_back' number of revisions.
         Returns the Function ARN.
@@ -1513,6 +1625,41 @@ class Zappa:
             FunctionName=function_name, ZipFile=response.content, Publish=publish
         )  # pragma: no cover
 
+        if publish:
+            version = response["Version"]
+            if (snap_start and snap_start != "None") or provisioned_concurrency is not None:
+                self.wait_until_lambda_function_version_is_active(function_name, version)
+
+            # Migrate Zappa-managed aliases so alias-routed traffic (ALB,
+            # SnapStart, provisioned concurrency, and API Gateway via
+            # apigateway_lambda_qualifier) actually reflects the rollback,
+            # instead of continuing to serve whatever version they last
+            # pointed to.
+            self.migrate_lambda_alias(function_name, ALB_LAMBDA_ALIAS, version, create_if_missing=False)
+
+            if snap_start and snap_start != "None":
+                self.migrate_lambda_alias(function_name, SNAPSTART_LAMBDA_ALIAS, version, create_if_missing=True)
+
+            if provisioned_concurrency is not None:
+                self.lambda_client.put_provisioned_concurrency_config(
+                    FunctionName=function_name,
+                    Qualifier=version,
+                    ProvisionedConcurrentExecutions=provisioned_concurrency,
+                )
+                self.wait_until_lambda_function_provisioned_concurrency_is_ready(function_name, version)
+                old_version = self.migrate_lambda_alias(
+                    function_name, PROVISIONED_CONCURRENCY_LAMBDA_ALIAS, version, create_if_missing=True
+                )
+                if old_version is not None and old_version != version:
+                    try:
+                        self.lambda_client.delete_provisioned_concurrency_config(
+                            FunctionName=function_name,
+                            Qualifier=old_version,
+                        )
+                    except botocore.exceptions.ClientError as e:
+                        if "ResourceNotFoundException" not in e.response["Error"]["Code"]:
+                            raise e
+
         return response["FunctionArn"]
 
     def get_minor_version(self, function_name):
@@ -1539,7 +1686,6 @@ class Zappa:
 
         wait()
         current = self.lambda_client.get_function_configuration(FunctionName=function_name)
-        previous = self.get_minor_version(function_name)
 
         # A version freezes the configuration $LATEST has when it is published.
         self.lambda_client.update_function_configuration(FunctionName=function_name, MemorySize=memory_size, Timeout=timeout)
@@ -1562,14 +1708,19 @@ class Zappa:
                 raise
             wait()
 
-        alias = dict(FunctionName=function_name, Name=MINOR_LAMBDA_ALIAS, FunctionVersion=version)
-        if previous is None:
-            self.lambda_client.create_alias(**alias)
-        else:
-            self.lambda_client.update_alias(**alias)
-            if previous != version:
-                self.lambda_client.delete_function(FunctionName=function_name, Qualifier=previous)
+        previous = self.migrate_lambda_alias(function_name, MINOR_LAMBDA_ALIAS, version)
+        if previous not in (None, version):
+            self.lambda_client.delete_function(FunctionName=function_name, Qualifier=previous)
         return version
+
+    def delete_minor_version(self, function_name):
+        """
+        Remove the minor alias and its version, if the function has them.
+        """
+        version = self.get_minor_version(function_name)
+        if version is not None:
+            self.lambda_client.delete_alias(FunctionName=function_name, Name=MINOR_LAMBDA_ALIAS)
+            self.lambda_client.delete_function(FunctionName=function_name, Qualifier=version)
 
     def wait_until_lambda_function_is_active(self, function_name):
         """
@@ -1588,6 +1739,89 @@ class Zappa:
         waiter = self.lambda_client.get_waiter("function_updated")
         logger.info(f"Waiting for lambda function [{function_name}] to be updated...")
         waiter.wait(FunctionName=function_name)
+
+    def wait_until_lambda_function_version_is_active(self, function_name, version):
+        """
+        Wait until the given published Lambda version's State=Active.
+
+        SnapStart snapshots are created asynchronously after a version is
+        published; invoking the version (directly, or via an alias) before
+        its snapshot is ready will fail. Provisioned concurrency can't be
+        configured on a version until it's active either. This must be
+        called before migrating any alias to a newly published version when
+        SnapStart or provisioned concurrency is enabled.
+        """
+        # https://boto3.amazonaws.com/v1/documentation/api/latest/reference/services/lambda.html#waiters
+        waiter = self.lambda_client.get_waiter("published_version_active")
+        logger.info(f"Waiting for lambda function [{function_name}] version [{version}] to become active...")
+        waiter.wait(FunctionName=function_name, Qualifier=version)
+
+    def wait_until_lambda_function_provisioned_concurrency_is_ready(
+        self, function_name, qualifier, poll_interval=5, timeout=600, sleep_func=time.sleep
+    ):
+        """
+        Wait until the given version/alias's provisioned concurrency has
+        finished initializing (Status=READY).
+
+        boto3 has no waiter for this, so it's polled manually. Invoking a
+        version/alias before its provisioned concurrency is ready falls back
+        to an on-demand cold start, defeating the point of enabling it, so
+        this must be called before migrating any alias to a newly
+        provisioned version.
+        """
+        elapsed = 0
+        while True:
+            response = self.lambda_client.get_provisioned_concurrency_config(
+                FunctionName=function_name,
+                Qualifier=qualifier,
+            )
+            status = response["Status"]
+            if status == "READY":
+                return
+            if status == "FAILED":
+                raise RuntimeError(
+                    f"Provisioned concurrency failed for lambda function [{function_name}] "
+                    f"qualifier [{qualifier}]: {response.get('StatusReason')}"
+                )
+            if elapsed >= timeout:
+                raise RuntimeError(
+                    f"Timed out waiting for provisioned concurrency on lambda function "
+                    f"[{function_name}] qualifier [{qualifier}]"
+                )
+            logger.info(
+                f"Waiting for provisioned concurrency on lambda function [{function_name}] "
+                f"qualifier [{qualifier}] to become ready..."
+            )
+            sleep_func(poll_interval)
+            elapsed += poll_interval
+
+    def migrate_lambda_alias(self, function_name, alias_name, version, create_if_missing=True):
+        """
+        Repoint `alias_name` to `version`. If the alias doesn't exist yet and
+        create_if_missing is True, create it instead of updating it.
+
+        Returns the alias's previous FunctionVersion, or None if it didn't
+        already exist.
+        """
+        try:
+            existing_alias = self.lambda_client.get_alias(FunctionName=function_name, Name=alias_name)
+        except botocore.exceptions.ClientError as e:
+            if "ResourceNotFoundException" not in e.response["Error"]["Code"]:
+                raise e
+            if create_if_missing:
+                self.lambda_client.create_alias(
+                    FunctionName=function_name,
+                    FunctionVersion=version,
+                    Name=alias_name,
+                )
+            return None
+
+        self.lambda_client.update_alias(
+            FunctionName=function_name,
+            FunctionVersion=version,
+            Name=alias_name,
+        )
+        return existing_alias["FunctionVersion"]
 
     def get_lambda_function(self, function_name):
         """
@@ -2056,9 +2290,30 @@ class Zappa:
     # API Gateway
     ##
 
+    @staticmethod
+    def _get_qualified_lambda_arn(lambda_arn: str, lambda_qualifier: Optional[str] = None) -> str:
+        """
+        Return a Lambda function ARN qualified with a version or alias.
+        """
+        if not lambda_qualifier:
+            return lambda_arn
+
+        qualifier = lambda_qualifier.strip()
+        if not qualifier:
+            return lambda_arn
+
+        parts = lambda_arn.split(":")
+        # Function ARN without qualifier has 7 parts:
+        # arn:partition:lambda:region:account:function:function-name
+        if len(parts) >= 8 and parts[5] == "function":
+            return ":".join(parts[:7] + [qualifier])
+
+        return f"{lambda_arn}:{qualifier}"
+
     def create_api_gateway_v2_routes(  # type: ignore[no-untyped-def]
         self,
         lambda_arn: str,
+        lambda_qualifier: Optional[str] = None,
         api_name: Optional[str] = None,
         api_key_required: bool = False,
         authorization_type: str = "NONE",
@@ -2072,6 +2327,8 @@ class Zappa:
         Returns the new Api CF resource.
         """
         import troposphere.apigatewayv2 as apigwv2
+
+        qualified_lambda_arn = self._get_qualified_lambda_arn(lambda_arn, lambda_qualifier)
 
         # Create the HTTP API
         http_api = apigwv2.Api("ApiV2")
@@ -2100,7 +2357,7 @@ class Zappa:
         integration = apigwv2.Integration("IntegrationV2")
         integration.ApiId = troposphere.Ref(http_api)
         integration.IntegrationType = "AWS_PROXY"
-        integration.IntegrationUri = lambda_arn
+        integration.IntegrationUri = qualified_lambda_arn
         integration.PayloadFormatVersion = "2.0"
         self.cf_template.add_resource(integration)
 
@@ -2128,7 +2385,7 @@ class Zappa:
 
         # Add Lambda permission for API Gateway v2 to invoke the function
         permission = troposphere.awslambda.Permission("ApiInvokePermissionV2")
-        permission.FunctionName = lambda_arn
+        permission.FunctionName = qualified_lambda_arn
         permission.Action = "lambda:InvokeFunction"
         permission.Principal = "apigateway.amazonaws.com"
         permission.SourceArn = troposphere.Join(
@@ -2150,6 +2407,7 @@ class Zappa:
     def create_websocket_api(
         self,
         lambda_arn: str,
+        lambda_qualifier: Optional[str] = None,
         api_name: Optional[str] = None,
         stage_name: str = "production",
     ):
@@ -2158,6 +2416,8 @@ class Zappa:
         Returns the new Api CF resource.
         """
         import troposphere.apigatewayv2 as apigwv2
+
+        qualified_lambda_arn = self._get_qualified_lambda_arn(lambda_arn, lambda_qualifier)
 
         ws_api = apigwv2.Api("WsApi")
         ws_api.Name = (api_name or lambda_arn.split(":")[-1]) + "-ws"
@@ -2175,7 +2435,7 @@ class Zappa:
                 "arn:aws:apigateway:",
                 troposphere.Ref("AWS::Region"),
                 ":lambda:path/2015-03-31/functions/",
-                lambda_arn,
+                qualified_lambda_arn,
                 "/invocations",
             ],
         )
@@ -2198,7 +2458,7 @@ class Zappa:
 
         # Lambda invoke permission
         permission = troposphere.awslambda.Permission("WsInvokePermission")
-        permission.FunctionName = lambda_arn
+        permission.FunctionName = qualified_lambda_arn
         permission.Action = "lambda:InvokeFunction"
         permission.Principal = "apigateway.amazonaws.com"
         permission.SourceArn = troposphere.Join(
@@ -2220,6 +2480,7 @@ class Zappa:
     def create_api_gateway_routes(  # type: ignore[no-untyped-def]
         self,
         lambda_arn: str,
+        lambda_qualifier: Optional[str] = None,
         api_name: Optional[str] = None,
         api_key_required: bool = False,
         authorization_type: str = "NONE",
@@ -2238,6 +2499,7 @@ class Zappa:
         if apigateway_version == "v2":
             return self.create_api_gateway_v2_routes(
                 lambda_arn=lambda_arn,
+                lambda_qualifier=lambda_qualifier,
                 api_name=api_name,
                 api_key_required=api_key_required,
                 authorization_type=authorization_type,
@@ -2268,13 +2530,14 @@ class Zappa:
 
         root_id = troposphere.GetAtt(restapi, "RootResourceId")
         invocation_prefix = "aws" if self.boto_session.region_name != "us-gov-west-1" else "aws-us-gov"
+        qualified_lambda_arn = self._get_qualified_lambda_arn(lambda_arn, lambda_qualifier)
         invocations_uri = (
             "arn:"
             + invocation_prefix
             + ":apigateway:"
             + self.boto_session.region_name
             + ":lambda:path/2015-03-31/functions/"
-            + lambda_arn
+            + qualified_lambda_arn
             + "/invocations"
         )
 
@@ -2283,7 +2546,7 @@ class Zappa:
         ##
         authorizer_resource = None
         if authorizer:
-            authorizer_lambda_arn = authorizer.get("arn", lambda_arn)
+            authorizer_lambda_arn = authorizer.get("arn", qualified_lambda_arn)
             lambda_uri = (
                 f"arn:{invocation_prefix}:apigateway:{self.boto_session.region_name}:"
                 f"lambda:path/2015-03-31/functions/{authorizer_lambda_arn}/invocations"
@@ -2736,11 +2999,8 @@ class Zappa:
             ):
                 description_kwargs[key] = value
             elif key == "LambdaConfig":
-                for lckey, lcvalue in value.items():
-                    if lckey in LambdaConfig:
-                        value[lckey] = LambdaConfig[lckey]
-                logger.debug("value", value)
-                description_kwargs[key] = value
+                description_kwargs[key] = {**value, **LambdaConfig}
+                logger.debug("LambdaConfig: %s", description_kwargs[key])
         if "LambdaConfig" not in description_kwargs:
             description_kwargs["LambdaConfig"] = LambdaConfig
         if "TemporaryPasswordValidityDays" in description_kwargs["Policies"]["PasswordPolicy"]:
@@ -2800,6 +3060,7 @@ class Zappa:
         endpoint_configuration=None,
         apigateway_version=DEFAULT_APIGATEWAY_VERSION,
         stage_name=None,
+        lambda_qualifier=None,
         websocket=False,
         websocket_stage_name=None,
     ):
@@ -2829,6 +3090,7 @@ class Zappa:
 
         self.create_api_gateway_routes(
             lambda_arn,
+            lambda_qualifier=lambda_qualifier,
             api_name=lambda_name,
             api_key_required=api_key_required,
             authorization_type=auth_type,
@@ -2843,6 +3105,7 @@ class Zappa:
         if websocket:
             self.create_websocket_api(
                 lambda_arn=lambda_arn,
+                lambda_qualifier=lambda_qualifier,
                 api_name=lambda_name,
                 stage_name=websocket_stage_name or stage_name or "production",
             )
@@ -3484,6 +3747,8 @@ class Zappa:
                     logger.info(f"Created {svc} event schedule for {function}!")
                 elif rule_response == "failed":
                     logger.error(f"Problem creating {svc} event schedule for {function}!")
+                elif rule_response == "updated":
+                    logger.info(f"Updated {svc} event schedule for {function}.")
                 elif rule_response == "exists":
                     logger.warning(f"{svc} event schedule for {function} already exists - Nothing to do here.")
                 elif rule_response == "dryrun":

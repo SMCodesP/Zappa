@@ -14,6 +14,10 @@
 
 
 - [About](#about)
+- [Quick Reference](#quick-reference)
+  - [Minimal Configs](#minimal-configs)
+  - [CLI Commands](#cli-commands)
+  - [Limitations and Constraints](#limitations-and-constraints)
 - [Installation and Configuration](#installation-and-configuration)
   - [Running the Initial Setup / Settings](#running-the-initial-setup--settings)
   - [Alternative: Generating Settings via CLI](#alternative-generating-settings-via-cli)
@@ -22,11 +26,13 @@
   - [Initial Deployments](#initial-deployments)
   - [Updates](#updates)
     - [Docker Workflows](#docker-workflows)
+      - [Settings that should NOT be used with Docker deployments](#settings-that-should-not-be-used-with-docker-deployments)
   - [Rollback](#rollback)
   - [Scheduling](#scheduling)
     - [Advanced Scheduling](#advanced-scheduling)
       - [Multiple Expressions](#multiple-expressions)
       - [Disabled Event](#disabled-event)
+      - [EventBridge Rule Naming](#eventbridge-rule-naming)
   - [Undeploy](#undeploy)
   - [Package](#package)
     - [How Zappa Makes Packages](#how-zappa-makes-packages)
@@ -101,14 +107,11 @@
   - [Endpoint Configuration](#endpoint-configuration)
     - [Example Private API Gateway configuration](#example-private-api-gateway-configuration)
   - [Cold Starts (Experimental)](#cold-starts-experimental)
+  - [SnapStart and Provisioned Concurrency](#snapstart-and-provisioned-concurrency)
   - [Lambda Test Console Usage](#lambda-test-console-usage)
     - [`raw_command`](#raw_command)
     - [`manage`](#manage)
-- [Zappa Guides](#zappa-guides)
-- [Zappa in the Press](#zappa-in-the-press)
-- [Sites Using Zappa](#sites-using-zappa)
-- [Related Projects](#related-projects)
-- [Hacks](#hacks)
+- [Community](#community)
 - [Contributing](#contributing)
     - [Using a Local Repo](#using-a-local-repo)
 
@@ -123,7 +126,7 @@
   <i>In a hurry? Click to see <a href="https://htmlpreview.github.io/?https://raw.githubusercontent.com/Miserlou/Talks/master/serverless-sf/big.quickstart.html">(now slightly out-dated) slides from Serverless SF</a>!</i>
 </p>
 
-**Zappa** makes it super easy to build and deploy server-less, event-driven Python applications (including, but not limited to, WSGI and ASGI web apps) on AWS Lambda + API Gateway. Think of it as "serverless" web hosting for your Python apps. That means **infinite scaling**, **zero downtime**, **zero maintenance** - and at a fraction of the cost of your current deployments!
+**Zappa** builds and deploys server-less, event-driven Python applications (including, but not limited to, WSGI and ASGI web apps) on AWS Lambda + API Gateway. Think of it as "serverless" web hosting for your Python apps. That means **infinite scaling**, **zero downtime**, **zero maintenance** - and at a fraction of the cost of your current deployments!
 
 If you've got a Python web app (including Django, Flask, FastAPI, and Starlette apps), it's as easy as:
 
@@ -133,7 +136,7 @@ $ zappa init
 $ zappa deploy
 ```
 
-and now you're server-less! _Wow!_
+and now you're server-less!
 
 > What do you mean "serverless"?
 
@@ -141,23 +144,94 @@ Okay, so there still is a server - but it only has a _40 millisecond_ life cycle
 
 With a traditional HTTP server, the server is online 24/7, processing requests one by one as they come in. If the queue of incoming requests grows too large, some requests will time out. With Zappa, **each request is given its own virtual HTTP "server"** by Amazon API Gateway. AWS handles the horizontal scaling automatically, so no requests ever time out. Each request then calls your application from a memory cache in AWS Lambda and returns the response via Python's WSGI interface. After your app returns, the "server" dies.
 
-Better still, with Zappa you only pay for the milliseconds of server time that you use, so it's many **orders of magnitude cheaper** than VPS/PaaS hosts like Linode or Heroku - and in most cases, it's completely free. Plus, there's no need to worry about load balancing or keeping servers online ever again.
+With Zappa you only pay for the milliseconds of server time that you use, so it's many **orders of magnitude cheaper** than VPS/PaaS hosts like Linode or Heroku - and in most cases, it's completely free. Plus, there's no need to worry about load balancing or keeping servers online ever again.
 
 It's great for deploying serverless microservices with frameworks like Flask and Bottle, and for hosting larger web apps and CMSes with Django. Zappa also supports ASGI frameworks like **FastAPI**, **Starlette**, and **Quart** — deploy async Python apps to Lambda with the same ease. You can use any WSGI or ASGI-compatible app you like! You **probably don't need to change your existing applications** to use it, and you're not locked into using it.
 
-Zappa also lets you build hybrid event-driven applications that can scale to **trillions of events** a year with **no additional effort** on your part! You also get **free SSL certificates**, **global app deployment**, **API access management**, **automatic security policy generation**, **precompiled C-extensions**, **auto keep-warms**, **oversized Lambda packages**, and **many other exclusive features**!
+Zappa also lets you build hybrid event-driven applications with **free SSL certificates**, **global app deployment**, **API access management**, **automatic security policy generation**, **precompiled C-extensions**, **auto keep-warms**, and **oversized Lambda packages**.
 
-And finally, Zappa is **super easy to use**. You can deploy your application with a single command out of the box!
-
-**Awesome!**
 
 <p align="center">
   <img src="http://i.imgur.com/f1PJxCQ.gif" alt="Zappa Demo Gif"/>
 </p>
 
+## Quick Reference
+
+### Minimal Configs
+
+**Flask / Bottle (WSGI):**
+
+```json
+{
+    "dev": {
+        "app_function": "your_module.app",
+        "s3_bucket": "your-s3-bucket"
+    }
+}
+```
+
+**Django:**
+
+```json
+{
+    "dev": {
+        "django_settings": "your_project.settings",
+        "s3_bucket": "your-s3-bucket"
+    }
+}
+```
+
+**FastAPI / Starlette / Quart (ASGI):**
+
+```json
+{
+    "dev": {
+        "app_function": "your_module.app",
+        "app_type": "asgi",
+        "s3_bucket": "your-s3-bucket"
+    }
+}
+```
+
+### CLI Commands
+
+| Command | Description |
+|---|---|
+| `zappa init` | Interactive setup, generates `zappa_settings.json` |
+| `zappa settings --stage <stage>` | Generate settings via CLI (non-interactive) |
+| `zappa deploy <stage>` | First deployment to a stage |
+| `zappa update <stage>` | Push code changes without touching API Gateway routes |
+| `zappa undeploy <stage>` | Remove API Gateway and Lambda function |
+| `zappa rollback <stage> -n <N>` | Roll back N versions |
+| `zappa schedule <stage>` | Register scheduled events and event sources |
+| `zappa unschedule <stage>` | Remove scheduled event rules |
+| `zappa package <stage>` | Build deployment package without deploying |
+| `zappa template <stage>` | Generate API Gateway CloudFormation template |
+| `zappa status <stage>` | Show deployment status and event schedules |
+| `zappa tail <stage>` | Stream CloudWatch logs |
+| `zappa invoke <stage> <func>` | Execute a function remotely |
+| `zappa manage <stage> <cmd>` | Run Django management command |
+| `zappa certify` | Set up SSL certificate for custom domain |
+
+### Limitations and Constraints
+
+| Constraint | Detail |
+|---|---|
+| Python versions | 3.9, 3.10, 3.11, 3.12, 3.13, 3.14, 3.15 |
+| Package size | 50MB zip limit; use [`slim_handler: true`](#large-projects) for larger projects |
+| Lambda timeout | Default 30s, max 900s; [API Gateway hard-limits at 30s](#application-load-balancer-event-source) (use ALB for longer) |
+| Concurrent executions | AWS default 1000; [request increase](#raising-aws-service-limits) via support ticket |
+| Virtual environment | Zappa must be installed in a venv; venv name must differ from project name |
+| Default IAM policy | Overly permissive; [customize for production](#custom-aws-iam-roles-and-policies-for-execution) |
+| Event function naming | Pattern `^[._A-Za-z0-9]{0,63}$` — [no hyphens allowed](#eventbridge-rule-naming) |
+| Async task args | Must be JSON-serializable, [under 256K](#restrictions) |
+| ASGI limitations | [No WebSocket via ASGI](#asgi-limitations), no lifespan protocol, no streaming responses |
+| Static files | Not designed for static assets; [use S3 + CloudFront](#serving-static-files--binary-uploads) |
+| VPC internet access | Lambda in VPC [requires NAT gateway](#running-tasks-in-a-vpc) for internet access |
+
 ## Installation and Configuration
 
-_Before you begin, make sure you are running Python 3.9/3.10/3.11/3.12/3.13/3.14 and you have a valid AWS account and your [AWS credentials file](https://blogs.aws.amazon.com/security/post/Tx3D6U6WSFGOK2H/A-New-and-Standardized-Way-to-Manage-Credentials-in-the-AWS-SDKs) is properly installed._
+_Before you begin, make sure you are running Python 3.9/3.10/3.11/3.12/3.13/3.14/3.15 and you have a valid AWS account and your [AWS credentials file](https://blogs.aws.amazon.com/security/post/Tx3D6U6WSFGOK2H/A-New-and-Standardized-Way-to-Manage-Credentials-in-the-AWS-SDKs) is properly installed._
 
 **Zappa** can easily be installed through pip, like so:
 
@@ -319,9 +393,9 @@ Once your settings are configured, you can package and deploy your application t
     Deploying..
     Your application is now live at: https://7k6anj0k99.execute-api.us-east-1.amazonaws.com/production
 
-And now your app is **live!** How cool is that?!
+And now your app is **live!**
 
-To explain what's going on, when you call `deploy`, Zappa will automatically package up your application and local virtual environment into a Lambda-compatible archive, replace any dependencies with versions with wheels compatible with lambda, set up the function handler and necessary WSGI Middleware, upload the archive to S3, create and manage the necessary Amazon IAM policies and roles, register it as a new Lambda function, create a new API Gateway resource, create WSGI-compatible routes for it, link it to the new Lambda function, and finally delete the archive from your S3 bucket. Handy!
+To explain what's going on, when you call `deploy`, Zappa will automatically package up your application and local virtual environment into a Lambda-compatible archive, replace any dependencies with versions with wheels compatible with lambda, set up the function handler and necessary WSGI Middleware, upload the archive to S3, create and manage the necessary Amazon IAM policies and roles, register it as a new Lambda function, create a new API Gateway resource, create WSGI-compatible routes for it, link it to the new Lambda function, and finally delete the archive from your S3 bucket.
 
 Be aware that the default IAM role and policy created for executing Lambda applies a liberal set of permissions.
 These are most likely not appropriate for production deployment of important applications. See the section
@@ -354,6 +428,15 @@ Update Example:
 
 Refer to [the blog post](https://ianwhitestone.work/zappa-serverless-docker/) for more details about how to leverage this functionality, and when you may want to.
 
+##### Settings that should NOT be used with Docker deployments
+
+When deploying with `--docker-image-uri`, the Docker image is responsible for bundling your application code and runtime. A few `zappa_settings` keys only make sense for zip-based deployments and will cause problems if left enabled for a Docker deployment:
+
+- `slim_handler`: This option splits the package into a slim handler and a separate project archive uploaded to S3. When enabled, Zappa writes an `ARCHIVE_PATH` into the generated `zappa_settings.py`, which makes the Lambda handler attempt to download the project archive from S3 at cold start and overlay it on your container's code. With a Docker deployment this either loads stale code from a previous zip deploy, or fails entirely if the archive is missing. **Do not set `slim_handler` for Docker deployments.** See [issue #1341](https://github.com/zappa/Zappa/issues/1341).
+- `runtime`: The Python runtime is determined by the Docker image, so this value is ignored for Docker deployments.
+
+Running `zappa deploy`, `zappa update`, or `zappa save-python-settings-file` with a Docker-targeted configuration will now fail fast when any incompatible setting above is detected. Undeploying a stage that previously used `slim_handler` will also remove the leftover `_current_project.tar.gz` archive from the configured S3 bucket.
+
 If you are using a custom Docker image for your Lambda runtime (e.g. if you want to use a newer version of Python that is not yet supported by Lambda out of the box) and you would like to bypass the Python version check, you can set an environment variable to do so:
 
     $ export ZAPPA_RUNNING_IN_DOCKER=True
@@ -370,13 +453,17 @@ You can also `rollback` the deployed code to a previous version by supplying the
 
     $ zappa rollback production -n 3
 
+`rollback` publishes the selected version's code as a new version and moves the Zappa-managed aliases (`current-alb-version`, `snapstart`, `provisioned-concurrency`) to it.
+
+With `snap_start` or `provisioned_concurrency` enabled, each `zappa update` publishes two versions (the code, then the configuration), so `-n 1` selects the current deploy's own code and `-n 2` selects the previous deploy. Each rollback publishes one more version, which shifts the count for the next rollback. List the published versions with `aws lambda list-versions-by-function` before rolling back. See [SnapStart and Provisioned Concurrency](#snapstart-and-provisioned-concurrency).
+
 ### Scheduling
 
 Zappa can be used to easily schedule functions to occur on regular intervals. This provides a much nicer, maintenance-free alternative to Celery!
 These functions will be packaged and deployed along with your `app_function` and called from the handler automatically.
 Just list your functions and the expression to schedule them using [cron or rate syntax](http://docs.aws.amazon.com/lambda/latest/dg/tutorial-scheduled-events-schedule-expressions.html) in your _zappa_settings.json_ file:
 
-**Note:** `function` path cannot exceed 64 characters.
+**Note:** The `function` value must match the pattern `^[._A-Za-z0-9]{0,63}$` — only letters, digits, dots, and underscores are allowed. Hyphens are **not** permitted. See [EventBridge Rule Naming](#eventbridge-rule-naming) for details.
 
 ```javascript
 {
@@ -449,6 +536,50 @@ In this case, you can disable it from running by setting `enabled` to `false` in
     }
 }
 ```
+
+##### EventBridge Rule Naming
+
+Zappa creates [EventBridge](https://docs.aws.amazon.com/eventbridge/latest/userguide/eb-rules.html) (formerly CloudWatch Events) rules for each scheduled event. The rule name encodes which Python function to execute, so the naming format matters.
+
+**How it works:** The rule name is built as `{lambda_name}-{function}`. When the scheduled event fires, Zappa's handler extracts the function to call by splitting the rule name on `-` and taking the **last segment**:
+
+```python
+whole_function = event["resources"][0].split("/")[-1].split("-")[-1]
+```
+
+For example, with lambda name `my-app-prod` and function `tasks.cleanup`:
+- Rule name: `my-app-prod-tasks.cleanup`
+- Handler extracts: `tasks.cleanup` (last segment after `-`)
+- Zappa imports and executes `tasks.cleanup`
+
+**Restrictions on `function`:**
+
+| Constraint | Value |
+|---|---|
+| Allowed characters | Letters, digits, dots (`.`), underscores (`_`) |
+| Pattern | `^[._A-Za-z0-9]{0,63}$` |
+| Max length | 63 characters |
+| Hyphens | **Forbidden** — would break the `-` split extraction |
+
+If the function were `my-tasks.cleanup`, the handler would extract only `cleanup` (the segment after the last `-`), and the import would fail.
+
+**The rule name must always end with the function path as the last hyphen-delimited segment.** If it doesn't, the handler silently skips execution — the event fires but nothing happens. The `name` setting field inserts a prefix into the rule name but does not change this requirement. The rule name becomes `{lambda_name}-{name}-{function}`, and the handler still extracts `{function}` as the last segment.
+
+```javascript
+{
+    "production": {
+       "events": [{
+           "function": "tasks.cleanup",
+           "name": "nightly",
+           "expression": "cron(0 0 * * ? *)"
+       }]
+    }
+}
+```
+
+Rule name: `my-app-prod-nightly-tasks.cleanup` — handler extracts `tasks.cleanup`.
+
+**Total rule name limit:** EventBridge rule names are capped at 64 characters. If the combined name exceeds this, Zappa automatically shortens the lambda name prefix using a SHA-1 hash. If the function name portion (or `{name}-{function}`) exceeds 63 characters, Zappa raises an error.
 
 ### Undeploy
 
@@ -563,9 +694,9 @@ For instance, suppose you have a basic application in a file called "my_app.py",
 
     $ zappa invoke production my_app.my_function
 
-Any remote print statements made and the value the function returned will then be printed to your local console. **Nifty!**
+Any remote print statements made and the value the function returned will then be printed to your local console.
 
-You can also invoke interpretable Python 3.9/3.10/3.11/3.12/3.13/3.14 strings directly by using `--raw`, like so:
+You can also invoke interpretable Python 3.9/3.10/3.11/3.12/3.13/3.14/3.15 strings directly by using `--raw`, like so:
 
     $ zappa invoke production "print(1 + 2 + 3)" --raw
 
@@ -1072,7 +1203,17 @@ to change Zappa's behavior. Use these at your own risk!
         // NOTE: Function URLs do NOT include stage names in their paths. Unlike API Gateway v1/v2 which include
         // the stage name in the URL (e.g., /dev/mypath), Function URLs route directly to your app (e.g., /mypath).
         // This means SCRIPT_NAME will be empty for Function URL requests, and PATH_INFO will contain the full path.
+        //
+        // NOTE: When `function_url_enabled` is true with `authorizer: "NONE"`, Zappa attaches TWO
+        // resource-policy statements with `Principal: "*"`: `FunctionURLAllowPublicAccess` for
+        // `lambda:InvokeFunctionUrl` and `FunctionURLAllowPublicAccessInvoke` for `lambda:InvokeFunction`.
+        // Both are required for unsigned calls to succeed; the AWS docs example at
+        // https://docs.aws.amazon.com/lambda/latest/dg/urls-auth.html only shows the first statement,
+        // but in practice the URL returns 403 AccessDeniedException without the second (see #1393).
+        // If you are adding a Function URL manually (e.g. outside Zappa) and seeing 403s with NONE
+        // auth, this two-statement shape is the missing piece.
         "apigateway_version": "v1", // optional, API Gateway version to use. Can be "v1" or "v2". Default "v1".
+        "apigateway_lambda_qualifier": "live", // optional, Lambda version or alias for API Gateway integrations. Default null: the unqualified function ARN, or Zappa's managed alias when `snap_start` or `provisioned_concurrency` is enabled. Zappa does not create or move an alias named here. See [SnapStart and Provisioned Concurrency](#snapstart-and-provisioned-concurrency).
         "architecture": "x86_64", // optional, Set Lambda Architecture, defaults to x86_64. For Graviton 2 use: arm64
         "async_source": "sns", // Source of async tasks. Defaults to "lambda"
         "async_resources": true, // Create the SNS topic and DynamoDB table to use. Defaults to true.
@@ -1080,7 +1221,7 @@ to change Zappa's behavior. Use these at your own risk!
         "async_response_table_read_capacity": 1,  // DynamoDB table read capacity; defaults to 1
         "async_response_table_write_capacity": 1,  // DynamoDB table write capacity; defaults to 1
         "aws_endpoint_urls": { "aws_service_name": "endpoint_url" }, // a dictionary of endpoint_urls that emulate the appropriate service.  Usually used for testing, for instance with `localstack`.
-        "aws_environment_variables" : {"your_key": "your_value"}, // A dictionary of environment variables that will be available to your deployed app via AWS Lambdas native environment variables. See also "environment_variables" and "remote_env" . Default {}.
+        "aws_environment_variables" : {"your_key": "your_value"}, // A dictionary of environment variables that will be available to your deployed app via AWS Lambdas native environment variables. Unlike "environment_variables", these ARE synced on `zappa update` and visible in the AWS Console/CLI. See also "environment_variables" and "remote_env" . Default {}.
         "aws_kms_key_arn": "your_aws_kms_key_arn", // Your AWS KMS Key ARN
         "aws_region": "aws-region-name", // optional, uses region set in profile or environment variables if not set here,
         "binary_support": true, // Enable automatic MIME-type based response encoding through API Gateway. Default true.
@@ -1116,7 +1257,7 @@ to change Zappa's behavior. Use these at your own risk!
         "django_settings": "your_project.production_settings", // The modular path to your Django project's settings. For Django projects only.
         "domain": "yourapp.yourdomain.com", // Required if you're using a domain
         "base_path": "your-base-path", // Optional base path for API gateway custom domain base path mapping. Default None. Not supported for use with Application Load Balancer event sources.
-        "environment_variables": {"your_key": "your_value"}, // A dictionary of environment variables that will be available to your deployed app. See also "remote_env" and "aws_environment_variables". Default {}.
+        "environment_variables": {"your_key": "your_value"}, // A dictionary of environment variables that will be available to your deployed app. NOT synced to the Lambda's native AWS config on `zappa update` (invisible in the console/CLI) - see "Setting Environment Variables" section below. See also "remote_env" and "aws_environment_variables". Default {}.
         "events": [
             {   // Recurring events
                 "function": "your_module.your_recurring_function", // The function to execute (Pattern: [._A-Za-z0-9]+).
@@ -1156,7 +1297,7 @@ to change Zappa's behavior. Use these at your own risk!
         "lambda_description": "Your Description", // However you want to describe your project for the AWS console. Default "Zappa Deployment".
         "lambda_handler": "your_custom_handler", // The name of Lambda handler. Default: handler.lambda_handler
         "layers": ["arn:aws:lambda:<region>:<account_id>:layer:<layer_name>:<layer_version>"], // optional lambda layers
-        "lambda_concurrency": 10, // Sets the maximum number of simultaneous executions for a function, and reserves capacity for that concurrency level. Default is None.
+        "lambda_concurrency": 10, // Sets the maximum number of simultaneous executions for a function, and reserves capacity for that concurrency level. Default is None. If `provisioned_concurrency` is also set, it cannot exceed this value.
         "lets_encrypt_key": "s3://your-bucket/account.key", // Let's Encrypt account key path. Can either be an S3 path or a local file path.
         "log_level": "DEBUG", // Set the Zappa log level. Can be one of CRITICAL, ERROR, WARNING, INFO and DEBUG. Default: DEBUG
         "manage_roles": true, // Have Zappa automatically create and define IAM execution roles and policies. Default true. If false, you must define your own IAM Role and role_name setting.
@@ -1165,20 +1306,21 @@ to change Zappa's behavior. Use these at your own risk!
         "minor_timeout_seconds": 900, // Maximum lifespan of the low-memory version (default 900).
         "ephemeral_storage": { "Size": 512 }, // Lambda function ephemeral_storage size in MB, Default 512, Max 10240
         "efs_config": [{ "Arn": "arn:aws:elasticfilesystem:...:access-point/fsap-...", "LocalMountPath": "/mnt/data" }], // Optional EFS configuration. See EFS section for details.
-        "num_retained_versions":null, // Indicates the number of old versions to retain for the lambda. If absent, keeps all the versions of the function.
+        "num_retained_versions":5, // Number of published Lambda versions to retain. Default 5. Older versions are deleted on `zappa update` to bound code-storage and (when SnapStart is enabled) snapshot-cache cost. Set to `null` to keep all versions. Must be `null` or at least 2 when `snap_start` or `provisioned_concurrency` is enabled, otherwise pruning could try to delete the version Zappa's managed alias still points to.
         "payload_compression": true, // Whether or not to enable API gateway payload compression (default: true)
         "payload_minimum_compression_size": 0, // The threshold size (in bytes) below which payload compression will not be applied (default: 0)
         "prebuild_script": "your_module.your_function", // Function to execute before uploading code
         "profile_name": "your-profile-name", // AWS profile credentials to use. Default 'default'. Removing this setting will use the AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY environment variables instead.
         "project_name": "MyProject", // The name of the project as it appears on AWS. Defaults to a slugified `pwd`.
+        "provisioned_concurrency": 5, // Number of pre-initialized execution environments to keep warm. Default null (disabled). Cannot be combined with `snap_start`, and cannot exceed `lambda_concurrency`. See [SnapStart and Provisioned Concurrency](#snapstart-and-provisioned-concurrency).
         "remote_env": "s3://my-project-config-files/filename.json", // optional file in s3 bucket containing a flat json object which will be used to set custom environment variables.
         "role_name": "MyLambdaRole", // Name of Zappa execution role. Default <project_name>-<env>-ZappaExecutionRole. To use a different, pre-existing policy, you must also set manage_roles to false.
         "role_arn": "arn:aws:iam::12345:role/app-ZappaLambdaExecutionRole", // ARN of Zappa execution role. Default to None. To use a different, pre-existing policy, you must also set manage_roles to false. This overrides role_name. Use with temporary credentials via GetFederationToken.
         "route53_enabled": true, // Have Zappa update your Route53 Hosted Zones when certifying with a custom domain. Default true.
-        "runtime": "python3.14", // Python runtime to use on Lambda. Can be one of: "python3.9", "python3.10", "python3.11", "python3.12", "python3.13", or "python3.14". Defaults to whatever the current Python being used is.
+        "runtime": "python3.15", // Python runtime to use on Lambda. Can be one of: "python3.9", "python3.10", "python3.11", "python3.12", "python3.13", "python3.14", or "python3.15". Defaults to whatever the current Python being used is.
         "s3_bucket": "dev-bucket", // Zappa zip bucket,
         "slim_handler": false, // Useful if project >50M. Set true to just upload a small handler to Lambda and load actual project from S3 at runtime. Default false.
-        "snap_start": "PublishedVersions", // Enable Lambda SnapStart for faster cold starts. Can be "PublishedVersions" or "None". Default "None".
+        "snap_start": "PublishedVersions", // Enable Lambda SnapStart for faster cold starts. Can be "PublishedVersions" or "None". Default "None". Cannot be combined with `provisioned_concurrency`. See [SnapStart and Provisioned Concurrency](#snapstart-and-provisioned-concurrency).
         "settings_file": "~/Projects/MyApp/settings/dev_settings.py", // Server side settings file location,
         "tags": { // Attach additional tags to AWS Resources
             "Key": "Value",  // Example Key and value
@@ -1243,7 +1385,7 @@ However, generally Zappa is designed for running your application code, not for 
 
 Your web application framework will likely be able to handle this for you automatically. For Flask, there is [Flask-S3](https://github.com/e-dard/flask-s3), and for Django, there is [Django-Storages](https://django-storages.readthedocs.io/en/latest/).
 
-Similarly, you may want to design your application so that static binary uploads go [directly to S3](http://docs.aws.amazon.com/AWSJavaScriptSDK/guide/browser-examples.html#Uploading_a_local_file_using_the_File_API), which then triggers an event response defined in your `events` setting! That's thinking serverlessly!
+Similarly, you may want to design your application so that static binary uploads go [directly to S3](http://docs.aws.amazon.com/AWSJavaScriptSDK/guide/browser-examples.html#Uploading_a_local_file_using_the_File_API), which then triggers an event response defined in your `events` setting.
 
 ### Enabling CORS
 
@@ -1254,6 +1396,8 @@ You can also simply handle CORS directly in your application. Your web framework
 ### Large Projects
 
 AWS currently limits Lambda zip sizes to 50 megabytes. If your project is larger than that, set `slim_handler: true` in your `zappa_settings.json`. In this case, your fat application package will be replaced with a small handler-only package. The handler file then pulls the rest of the large project down from S3 at run time! The initial load of the large project may add to startup overhead, but the difference should be minimal on a warm lambda function. Note that this will also eat into the storage space of your application function. Note that AWS [supports](https://aws.amazon.com/blogs/compute/using-larger-ephemeral-storage-for-aws-lambda/) custom `/tmp` directory storage size in a range of 512 - 10240 MB. Use `ephemeral_storage` in `zappa_settings.json` to adjust to your needs if your project is larger than default 512 MB.
+
+The project archive (`s3://<s3_bucket>/<stage>_<project_name>_current_project.tar.gz`) is a runtime dependency: it is downloaded on every cold start for as long as the stage is deployed. Do not apply an age-based S3 lifecycle expiration rule to the deploy bucket, as it will eventually delete the archive of a deployed stage and every cold start will fail. To limit storage growth, enable bucket versioning and expire only *noncurrent* versions. If the archive is missing, run `zappa update <stage>` to re-upload it.
 
 ### Enabling Bash Completion
 
@@ -1381,6 +1525,8 @@ your_value = os.environ.get('your_key')
 ```
 
 If your project needs to be aware of the type of environment you're deployed to, you'll also be able to get `SERVERTYPE` (AWS Lambda), `FRAMEWORK` (Zappa), `PROJECT` (your project name) and `STAGE` (_dev_, _production_, etc.) variables at any time.
+
+> **Note:** `environment_variables` are baked into the deployed `zappa_settings.py` file and only exported to `os.environ` by Zappa's own handler at request time. They are **not** synchronized with the Lambda's native AWS config on `zappa update` — a key added here won't show up in the AWS Console or `aws lambda get-function-configuration`. Use `aws_environment_variables` if you need that.
 
 #### Remote AWS Environment Variables
 
@@ -1942,7 +2088,8 @@ def handle_message(event, context):
     body = event.get("body", "{}")
     data = json.loads(body)
     # Echo the message back to the sender
-    send_message(event, {"echo": data})
+    connection_id = event["requestContext"]["connectionId"]
+    send_message(connection_id, {"echo": data})
     return {"statusCode": 200}
 ```
 
@@ -1972,8 +2119,9 @@ class MyWebSocket(ZappaWebSocketServer):
         return {"statusCode": 200}
 
     def on_message(self, event, context):
+        connection_id = event["requestContext"]["connectionId"]
         data = json.loads(event.get("body", "{}"))
-        send_message(event, {"echo": data})
+        send_message(connection_id, {"echo": data})
         return {"statusCode": 200}
 
     # on_disconnect is optional — only overridden methods are registered
@@ -1983,13 +2131,21 @@ Both examples are complete `app.py` files. The `@on_connect` and `@on_message` h
 
 #### Sending Messages to Clients
 
-Use `send_message(event, data)` to push messages to a connected client. The data will be JSON-encoded automatically unless it is already a string or bytes:
+Use `send_message(connection_id, data)` to send a message to any connected client by its connection ID. The Zappa handler automatically sets the `REQUEST_DOMAIN_NAME` and `STAGE` environment variables, so no endpoint configuration is needed.
+
+The `data` argument accepts three types:
+- **`dict`** — JSON-encoded to a UTF-8 byte string
+- **`str`** — encoded as UTF-8 bytes
+- **`bytes`** — sent as-is (raw binary)
 
 ```python
 from zappa.websocket import send_message
 
-send_message(event, {"type": "notification", "text": "Hello!"})
-send_message(event, "raw string payload")
+connection_id = event["requestContext"]["connectionId"]
+send_message(connection_id, {"type": "notification", "text": "Hello!"})
+send_message(connection_id, "raw string payload")
+
+send_message(other_connection_id, {"type": "broadcast", "text": "Hi everyone!"})
 ```
 
 #### How It Works
@@ -2063,7 +2219,35 @@ apigateway_resource_policy.json:
 
 ### Cold Starts (Experimental)
 
-Lambda may provide additional resources than provisioned during cold start initialization. Set `INSTANTIATE_LAMBDA_HANDLER_ON_IMPORT=True` to instantiate the lambda handler on import. This is an experimental feature - if startup time is critical, look into using Provisioned Concurrency.
+Lambda may provide additional resources than provisioned during cold start initialization. Set `INSTANTIATE_LAMBDA_HANDLER_ON_IMPORT=True` to instantiate the lambda handler on import. This is an experimental feature - if startup time is critical, look into using [SnapStart or Provisioned Concurrency](#snapstart-and-provisioned-concurrency).
+
+### SnapStart and Provisioned Concurrency
+
+SnapStart and provisioned concurrency only apply to a published Lambda version or alias, never to `$LATEST`. When `snap_start` or `provisioned_concurrency` is set, Zappa manages an alias and points API Gateway (REST, HTTP API, WebSocket) at it:
+
+| Setting | Managed alias |
+|---|---|
+| `snap_start` | `snapstart` |
+| `provisioned_concurrency` | `provisioned-concurrency` |
+
+The two settings cannot be combined (AWS does not support SnapStart with provisioned concurrency), and `provisioned_concurrency` cannot exceed `lambda_concurrency`.
+
+On each `zappa update`, Zappa:
+
+1. uploads the code and publishes a version,
+2. updates the function configuration and publishes a second version that captures it,
+3. waits for that version to become Active (with `snap_start`, this is when its snapshot is ready),
+4. with `provisioned_concurrency`: configures provisioned concurrency on that version and waits up to 600 seconds for it to become Ready,
+5. repoints the managed alias, and the `current-alb-version` alias when an ALB is used,
+6. with `provisioned_concurrency`: removes the previous version's provisioned concurrency.
+
+Things to know:
+
+- **Cost during an update.** Between steps 4 and 6 both the previous and the new version hold provisioned concurrency.
+- **What the alias covers.** Only API Gateway and ALB traffic goes through an alias. Function URLs, scheduled `events`, `keep_warm`, event sources, and async tasks invoke `$LATEST`, so they get no SnapStart or provisioned concurrency benefit ([#1482](https://github.com/zappa/Zappa/issues/1482)).
+- **Custom `apigateway_lambda_qualifier`.** Zappa does not create or move an alias you name there. Create it before deploying and repoint it after each `zappa update`.
+- **Version retention.** `num_retained_versions` must be `null` or at least 2, because each update publishes two versions.
+- **Rollback.** See [Rollback](#rollback) for how the two versions per update affect `-n`.
 
 ### Lambda Test Console Usage
 
@@ -2096,83 +2280,9 @@ Example:
 }
 ```
 
-## Zappa Guides
+## Community
 
-- [Django-Zappa tutorial (screencast)](https://www.youtube.com/watch?v=plUrbPN0xc8&feature=youtu.be).
-- [Using Django-Zappa, Part 1](https://serverlesscode.com/post/zappa-wsgi-for-python/).
-- [Using Django-Zappa, Part 2: VPCs](https://serverlesscode.com/post/zappa-wsgi-for-python-pt-2/).
-- [Building Serverless Microservices with Zappa and Flask](https://gun.io/blog/serverless-microservices-with-zappa-and-flask/)
-- [Zappa で Hello World するまで (Japanese)](http://qiita.com/satoshi_iwashita/items/505492193317819772c7)
-- [How to Deploy Zappa with CloudFront, RDS and VPC](https://jinwright.net/how-deploy-serverless-wsgi-app-using-zappa/)
-- [Secure 'Serverless' File Uploads with AWS Lambda, S3, and Zappa](http://blog.stratospark.com/secure-serverless-file-uploads-with-aws-lambda-s3-zappa.html)
-- [Deploy a Serverless WSGI App using Zappa, CloudFront, RDS, and VPC](https://docs.google.com/presentation/d/1aYeOMgQl4V_fFgT5VNoycdXtob1v6xVUWlyxoTEiTw0/edit#slide=id.p)
-- [AWS: Deploy Alexa Ask Skills with Flask-Ask and Zappa](https://developer.amazon.com/blogs/post/8e8ad73a-99e9-4c0f-a7b3-60f92287b0bf/New-Alexa-Tutorial-Deploy-Flask-Ask-Skills-to-AWS-Lambda-with-Zappa)
-- [Guide to using Django with Zappa](https://edgarroman.github.io/zappa-django-guide/)
-- [Zappa and LambCI](https://seancoates.com/blogs/zappa-and-lambci/)
-- [Building A Serverless Image Processing SaaS using Zappa](https://medium.com/99serverless/building-a-serverless-image-processing-saas-9ef68b594076)
-- [Serverless Slack Slash Commands with Python and Zappa](https://renzo.lucioni.xyz/serverless-slash-commands-with-python/)
-- [Bringing Tokusatsu to AWS using Python, Flask, Zappa and Contentful](https://www.contentful.com/blog/2018/03/07/bringing-tokusatsu-to-aws-using-python-flask-zappa-and-contentful/)
-- [AWS Summit 2018 Seoul - Zappa와 함께하는 Serverless Microservice](https://www.slideshare.net/YunSeopSong/zappa-serverless-microservice-94410308/)
-- [Book - Building Serverless Python Web Services with Zappa](https://github.com/PacktPublishing/Building-Serverless-Python-Web-Services-with-Zappa)
-- [Vider sa flask dans une lambda](http://free_zed.gitlab.io/articles/2019/11/vider-sa-flask-dans-une-lambda/)[French]
-- _Your guide here?_
-
-## Zappa in the Press
-
-- _[Zappa Serves Python, Minus the Servers](http://www.infoworld.com/article/3031665/application-development/zappa-serves-python-web-apps-minus-the-servers.html)_
-- _[Zappa lyfter serverlösa applikationer med Python](http://computersweden.idg.se/2.2683/1.649895/zappa-lyfter-python)_
-- _[Interview: Rich Jones on Zappa](https://serverlesscode.com/post/rich-jones-interview-django-zappa/)_
-- [Top 10 Python Libraries of 2016](https://tryolabs.com/blog/2016/12/20/top-10-python-libraries-of-2016/)
-
-## Sites Using Zappa
-
-- [Mailchimp Signup Utility](https://github.com/sasha42/Mailchimp-utility) - A microservice for adding people to a mailing list via API.
-- [Zappa Slack Inviter](https://github.com/Miserlou/zappa-slack-inviter) - A tiny, server-less service for inviting new users to your Slack channel.
-- [Serverless Image Host](https://github.com/Miserlou/serverless-imagehost) - A thumbnailing service with Flask, Zappa and Pillow.
-- [Zappa BitTorrent Tracker](https://github.com/Miserlou/zappa-bittorrent-tracker) - An experimental server-less BitTorrent tracker. Work in progress.
-- [JankyGlance](https://github.com/Miserlou/JankyGlance) - A server-less Yahoo! Pipes replacement.
-- [LambdaMailer](https://github.com/tryolabs/lambda-mailer) - A server-less endpoint for processing a contact form.
-- [Voter Registration Microservice](https://topics.arlingtonva.us/2016/11/voter-registration-search-microservice/) - Official backup to to the Virginia Department of Elections portal.
-- [FreePoll Online](https://www.freepoll.online) - A simple and awesome say for groups to make decisions.
-- [PasteOfCode](https://paste.ofcode.org/) - A Zappa-powered paste bin.
-- And many more, including banks, governments, startups, enterprises and schools!
-
-Are you using Zappa? Let us know and we'll list your site here!
-
-## Related Projects
-
-- [Mackenzie](http://github.com/Miserlou/Mackenzie) - AWS Lambda Infection Toolkit
-- [NoDB](https://github.com/Miserlou/NoDB) - A simple, server-less, Pythonic object store based on S3.
-- [zappa-cms](http://github.com/Miserlou/zappa-cms) - A tiny server-less CMS for busy hackers. Work in progress.
-- [zappa-django-utils](https://github.com/Miserlou/zappa-django-utils) - Utility commands to help Django deployments.
-- [flask-ask](https://github.com/johnwheeler/flask-ask) - A framework for building Amazon Alexa applications. Uses Zappa for deployments.
-- [zappa-file-widget](https://github.com/anush0247/zappa-file-widget) - A Django plugin for supporting binary file uploads in Django on Zappa.
-- [zops](https://github.com/bjinwright/zops) - Utilities for teams and continuous integrations using Zappa.
-- [cookiecutter-mobile-backend](https://github.com/narfman0/cookiecutter-mobile-backend/) - A `cookiecutter` Django project with Zappa and S3 uploads support.
-- [zappa-examples](https://github.com/narfman0/zappa-examples/) - Flask, Django, image uploads, and more!
-- [zappa-hug-example](https://github.com/mcrowson/zappa-hug-example) - Example of a Hug application using Zappa.
-- [Zappa Docker Image](https://github.com/danielwhatmuff/zappa) - A Docker image for running Zappa locally, based on Lambda Docker.
-- [zappa-dashing](https://github.com/nikos/zappa-dashing) - Monitor your AWS environment (health/metrics) with Zappa and CloudWatch.
-- [s3env](https://github.com/cameronmaske/s3env) - Manipulate a remote Zappa environment variable key/value JSON object file in an S3 bucket through the CLI.
-- [zappa_resize_image_on_fly](https://github.com/wobeng/zappa_resize_image_on_fly) - Resize images on the fly using Flask, Zappa, Pillow, and OpenCV-python.
-- [zappa-ffmpeg](https://github.com/ubergarm/zappa-ffmpeg) - Run ffmpeg inside a lambda for serverless transformations.
-- [gdrive-lambda](https://github.com/richiverse/gdrive-lambda) - pass json data to a csv file for end users who use Gdrive across the organization.
-- [travis-build-repeat](https://github.com/bcongdon/travis-build-repeat) - Repeat TravisCI builds to avoid stale test results.
-- [wunderskill-alexa-skill](https://github.com/mcrowson/wunderlist-alexa-skill) - An Alexa skill for adding to a Wunderlist.
-- [xrayvision](https://github.com/mathom/xrayvision) - Utilities and wrappers for using AWS X-Ray with Zappa.
-- [terraform-aws-zappa](https://github.com/dpetzold/terraform-aws-zappa) - Terraform modules for creating a VPC, RDS instance, ElastiCache Redis and CloudFront Distribution for use with Zappa.
-- [zappa-sentry](https://github.com/jneves/zappa-sentry) - Integration with Zappa and Sentry
-- [IOpipe](https://github.com/iopipe/iopipe-python#zappa) - Monitor, profile and analyze your Zappa apps.
-
-## Hacks
-
-Zappa goes quite far beyond what Lambda and API Gateway were ever intended to handle. As a result, there are quite a few hacks in here that allow it to work. Some of those include, but aren't limited to..
-
-- Using VTL to map body, headers, method, params and query strings into JSON, and then turning that into valid WSGI.
-- Attaching response codes to response bodies, Base64 encoding the whole thing, using that as a regex to route the response code, decoding the body in VTL, and mapping the response body to that.
-- Packing and _Base58_ encoding multiple cookies into a single cookie because we can only map one kind.
-- Forcing the case permutations of "Set-Cookie" in order to return multiple headers at the same time.
-- Turning cookie-setting 301/302 responses into 200 responses with HTML redirects, because we have no way to set headers on redirects.
+For guides, press coverage, sites using Zappa, related projects, and implementation details, see [Community & Resources](docs/community.md).
 
 ## Contributing
 

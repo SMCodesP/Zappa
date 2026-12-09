@@ -1,20 +1,21 @@
 import asyncio
 import base64
 import collections
-import datetime
+import functools
 import importlib
 import inspect
 import json
 import logging
 import os
+import shutil
 import sys
 import tarfile
+import time
 import traceback
 from http import HTTPStatus
 from types import ModuleType
 from typing import Any, Dict, List, Tuple
 
-import boto3
 from werkzeug.wrappers import Response
 
 # This file may be copied into a project's root,
@@ -25,19 +26,13 @@ try:
     from zappa.utilities import (
         DEFAULT_TEXT_MIMETYPES,
         import_and_get_function,
-        merge_headers,
         parse_s3_url,
     )
     from zappa.wsgi import common_log, create_wsgi_request
 except ImportError:  # pragma: no cover
     from .asgi import ASGIHandler, create_asgi_request_body, create_asgi_scope
     from .middleware import ZappaWSGIMiddleware
-    from .utilities import (
-        DEFAULT_TEXT_MIMETYPES,
-        import_and_get_function,
-        merge_headers,
-        parse_s3_url,
-    )
+    from .utilities import DEFAULT_TEXT_MIMETYPES, import_and_get_function, parse_s3_url
     from .wsgi import common_log, create_wsgi_request
 
 
@@ -45,6 +40,48 @@ except ImportError:  # pragma: no cover
 logging.basicConfig()
 logger = logging.getLogger(__name__)
 logger.setLevel(logging.INFO)
+
+# Coroutine-function check used by `LambdaHandler._is_asgi_app()`. https://github.com/zappa/Zappa/issues/1501
+# Python < 3.12: `asgiref.sync.markcoroutinefunction` sets the `_is_coroutine` marker,
+# which only `asyncio.iscoroutinefunction` honours.
+# Python 3.12+: `inspect.markcoroutinefunction` replaces that marker.
+# `asyncio.iscoroutinefunction` is deprecated since Python 3.14 and is not called on 3.12+.
+# TODO: use `inspect.iscoroutinefunction` directly once Python 3.11 support is dropped.
+if hasattr(inspect, "markcoroutinefunction"):
+    iscoroutinefunction = inspect.iscoroutinefunction
+else:
+    iscoroutinefunction = asyncio.iscoroutinefunction  # type: ignore[assignment]
+
+POSITIONAL_PARAMETER_KINDS = (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
+ASGI_APP_ARGUMENT_COUNT = 3  # scope, receive, send
+
+
+def is_coroutine_function(obj: Any) -> bool:
+    """
+    `iscoroutinefunction` that looks through `functools.partial`.
+    `asyncio.iscoroutinefunction` (Python < 3.12) does not find the `_is_coroutine` marker behind a partial.
+    https://github.com/zappa/Zappa/issues/1506
+    """
+    while isinstance(obj, functools.partial):
+        obj = obj.func
+    return iscoroutinefunction(obj)
+
+
+def accepts_asgi_arguments(signature: inspect.Signature) -> bool:
+    """
+    Whether a callable with the given signature can be called as `app(scope, receive, send)`.
+    https://github.com/zappa/Zappa/issues/1505
+    """
+    # Exclude 'self' for unbound methods
+    parameters = [p for p in signature.parameters.values() if p.name != "self"]
+    required = [p for p in parameters if p.default is inspect.Parameter.empty]
+    if any(p.kind is inspect.Parameter.KEYWORD_ONLY for p in required):
+        return False
+    required_positional_count = len([p for p in required if p.kind in POSITIONAL_PARAMETER_KINDS])
+    if any(p.kind is inspect.Parameter.VAR_POSITIONAL for p in parameters):
+        return required_positional_count <= ASGI_APP_ARGUMENT_COUNT
+    return required_positional_count == ASGI_APP_ARGUMENT_COUNT
+
 
 # Lightweight response object for common_log (avoids class-per-request overhead)
 _LogResponse = collections.namedtuple("_LogResponse", ["status_code", "content"])
@@ -79,136 +116,158 @@ class LambdaHandler:
     def __init__(self, settings_name="zappa_settings", session=None):
         # We haven't cached our settings yet, load the settings and app.
         if not self.settings:
-            # Loading settings from a python module
-            self.settings = importlib.import_module(settings_name)
-            self.settings_name = settings_name
-            self.session = session
-
-            # Custom log level
-            if self.settings.LOG_LEVEL:
-                level = logging.getLevelName(self.settings.LOG_LEVEL)
-                logger.setLevel(level)
-                # https://github.com/zappa/Zappa/issues/1336
-                # @ceturc 2024-08-13
-                # Backwards compatibility to set root logger level after 0.59.0
-                root_logger = logging.getLogger()
-                root_logger.setLevel(level)
-
-            remote_env = getattr(self.settings, "REMOTE_ENV", None)
-            remote_bucket, remote_file = parse_s3_url(remote_env)
-
-            if remote_bucket and remote_file:
-                self.load_remote_settings(remote_bucket, remote_file)
-
-            # Let the system know that this will be a Lambda/Zappa/Stack
-            os.environ["SERVERTYPE"] = "AWS Lambda"
-            os.environ["FRAMEWORK"] = "Zappa"
             try:
-                os.environ["PROJECT"] = self.settings.PROJECT_NAME
-                os.environ["STAGE"] = self.settings.API_STAGE
-            except Exception:  # pragma: no cover
-                pass
+                self._load_settings_and_app(settings_name, session)
+            except BaseException:
+                # Cache nothing, so the next invocation loads again rather than serving
+                # every request with no app.
+                self.settings = None
+                raise
 
-            # Set any locally defined env vars
-            # Environment variable keys can't be Unicode
-            # https://github.com/Miserlou/Zappa/issues/604
-            for key in self.settings.ENVIRONMENT_VARIABLES:
-                os.environ[key] = self.settings.ENVIRONMENT_VARIABLES[key]
+    def _load_settings_and_app(self, settings_name, session):
+        # Loading settings from a python module
+        self.settings = importlib.import_module(settings_name)
+        self.settings_name = settings_name
+        self.session = session
 
-            # Pulling from S3 if given a zip path
-            project_archive_path = getattr(self.settings, "ARCHIVE_PATH", None)
-            if project_archive_path:
-                self.load_remote_project_archive(project_archive_path)
+        # Custom log level
+        if self.settings.LOG_LEVEL:
+            level = logging.getLevelName(self.settings.LOG_LEVEL)
+            logger.setLevel(level)
+            # https://github.com/zappa/Zappa/issues/1336
+            # @ceturc 2024-08-13
+            # Backwards compatibility to set root logger level after 0.59.0
+            root_logger = logging.getLogger()
+            root_logger.setLevel(level)
 
-            # Load compiled library to the PythonPath
-            # checks if we are the slim_handler since this is not needed otherwise
-            # https://github.com/Miserlou/Zappa/issues/776
-            is_slim_handler = getattr(self.settings, "SLIM_HANDLER", False)
-            if is_slim_handler:
-                included_libraries = getattr(self.settings, "INCLUDE", [])
-                try:
-                    from ctypes import cdll
+        remote_env = getattr(self.settings, "REMOTE_ENV", None)
+        remote_bucket, remote_file = parse_s3_url(remote_env)
 
-                    for library in included_libraries:
-                        try:
-                            cdll.LoadLibrary(os.path.join(os.getcwd(), library))
-                        except OSError:
-                            print("Failed to find library: {}...right filename?".format(library))
-                except ImportError:
-                    print("Failed to import cytpes library")
+        if remote_bucket and remote_file:
+            self.load_remote_settings(remote_bucket, remote_file)
 
-            # This is a non-WSGI application
-            # https://github.com/Miserlou/Zappa/pull/748
-            if not hasattr(self.settings, "APP_MODULE") and not self.settings.DJANGO_SETTINGS:
-                self.app_module = None
-                wsgi_app_function = None
-            # This is probably a normal WSGI app (Or django with overloaded wsgi application)
-            # https://github.com/Miserlou/Zappa/issues/1164
-            elif hasattr(self.settings, "APP_MODULE"):
-                if self.settings.DJANGO_SETTINGS:
-                    sys.path.append("/var/task")
-                    from django.conf import (
-                        ENVIRONMENT_VARIABLE as SETTINGS_ENVIRONMENT_VARIABLE,
-                    )
+        # Let the system know that this will be a Lambda/Zappa/Stack
+        os.environ["SERVERTYPE"] = "AWS Lambda"
+        os.environ["FRAMEWORK"] = "Zappa"
+        try:
+            os.environ["PROJECT"] = self.settings.PROJECT_NAME
+            os.environ["STAGE"] = self.settings.API_STAGE
+        except Exception:  # pragma: no cover
+            pass
 
-                    # add the Lambda root path into the sys.path
-                    self.trailing_slash = True
-                    os.environ[SETTINGS_ENVIRONMENT_VARIABLE] = self.settings.DJANGO_SETTINGS
-                else:
-                    self.trailing_slash = False
+        # Set any locally defined env vars
+        # Environment variable keys can't be Unicode
+        # https://github.com/Miserlou/Zappa/issues/604
+        for key in self.settings.ENVIRONMENT_VARIABLES:
+            os.environ[key] = self.settings.ENVIRONMENT_VARIABLES[key]
 
-                # The app module
-                self.app_module = importlib.import_module(self.settings.APP_MODULE)
+        # Pulling from S3 if given a zip path
+        project_archive_path = getattr(self.settings, "ARCHIVE_PATH", None)
+        if project_archive_path:
+            self.load_remote_project_archive(project_archive_path)
 
-                # The application
-                wsgi_app_function = getattr(self.app_module, self.settings.APP_FUNCTION)
-            # Django gets special treatment.
-            else:
-                try:  # Support both for tests
-                    from zappa.ext.django_zappa import get_django_wsgi
-                except ImportError:  # pragma: no cover
-                    from django_zappa_app import get_django_wsgi
+        # Load compiled library to the PythonPath
+        # checks if we are the slim_handler since this is not needed otherwise
+        # https://github.com/Miserlou/Zappa/issues/776
+        is_slim_handler = getattr(self.settings, "SLIM_HANDLER", False)
+        if is_slim_handler:
+            included_libraries = getattr(self.settings, "INCLUDE", [])
+            try:
+                from ctypes import cdll
 
-                # Get the Django WSGI app from our extension
-                wsgi_app_function = get_django_wsgi(self.settings.DJANGO_SETTINGS)
+                for library in included_libraries:
+                    try:
+                        cdll.LoadLibrary(os.path.join(os.getcwd(), library))
+                    except OSError:
+                        print("Failed to find library: {}...right filename?".format(library))
+            except ImportError:
+                print("Failed to import cytpes library")
+
+        # This is a non-WSGI application
+        # https://github.com/Miserlou/Zappa/pull/748
+        if not hasattr(self.settings, "APP_MODULE") and not self.settings.DJANGO_SETTINGS:
+            self.app_module = None
+            wsgi_app_function = None
+        # This is probably a normal WSGI app (Or django with overloaded wsgi application)
+        # https://github.com/Miserlou/Zappa/issues/1164
+        elif hasattr(self.settings, "APP_MODULE"):
+            if self.settings.DJANGO_SETTINGS:
+                sys.path.append("/var/task")
+                from django.conf import (
+                    ENVIRONMENT_VARIABLE as SETTINGS_ENVIRONMENT_VARIABLE,
+                )
+
+                # add the Lambda root path into the sys.path
                 self.trailing_slash = True
-
-            # Determine app type: explicit setting, auto-detection, or default to WSGI
-            self.app_type = getattr(self.settings, "APP_TYPE", None)
-            if self.app_type == "asgi" and wsgi_app_function is not None:
-                if not self._is_asgi_app(wsgi_app_function):
-                    logger.warning(
-                        "app_type is 'asgi' but %s.%s does not look like an ASGI callable. "
-                        "Verify your app_function points to an async callable with signature (scope, receive, send).",
-                        self.settings.APP_MODULE,
-                        self.settings.APP_FUNCTION,
-                    )
-                self.asgi_app = wsgi_app_function
-                self.wsgi_app = None
-            elif self.app_type is None and wsgi_app_function is not None and self._is_asgi_app(wsgi_app_function):
-                self.app_type = "asgi"
-                self.asgi_app = wsgi_app_function
-                self.wsgi_app = None
+                os.environ[SETTINGS_ENVIRONMENT_VARIABLE] = self.settings.DJANGO_SETTINGS
             else:
-                self.wsgi_app = ZappaWSGIMiddleware(wsgi_app_function)
+                self.trailing_slash = False
 
-            # Import WebSocket handler module to populate the route registry.
-            # The module path is auto-detected at deploy time and written
-            # into zappa_settings.py as WEBSOCKET_HANDLER_MODULE.
-            ws_module = getattr(self.settings, "WEBSOCKET_HANDLER_MODULE", None)
-            if ws_module:
-                try:
-                    importlib.import_module(ws_module)
-                except ImportError:
-                    logger.error(
-                        "Failed to import WEBSOCKET_HANDLER_MODULE '%s'. "
-                        "Verify the module is included in your deployment package.",
-                        ws_module,
-                    )
+            # The app module
+            self.app_module = importlib.import_module(self.settings.APP_MODULE)
 
-    def _get_boto_session(self) -> boto3.Session:
-        """Return the configured boto3 session, or create a default one."""
-        return self.session if self.session else boto3.Session()
+            # The application
+            wsgi_app_function = getattr(self.app_module, self.settings.APP_FUNCTION)
+        # Django gets special treatment.
+        else:
+            try:  # Support both for tests
+                from zappa.ext.django_zappa import get_django_wsgi
+            except ImportError:  # pragma: no cover
+                from django_zappa_app import get_django_wsgi
+
+            # Get the Django WSGI app from our extension
+            wsgi_app_function = get_django_wsgi(self.settings.DJANGO_SETTINGS)
+            self.trailing_slash = True
+
+        # Determine app type: explicit setting, auto-detection, or default to WSGI
+        self.app_type = getattr(self.settings, "APP_TYPE", None)
+        if self.app_type == "asgi" and wsgi_app_function is not None:
+            if not self._is_asgi_app(wsgi_app_function):
+                logger.warning(
+                    "app_type is 'asgi' but %s.%s does not look like an ASGI callable. "
+                    "Verify your app_function points to an async callable with signature (scope, receive, send).",
+                    self.settings.APP_MODULE,
+                    self.settings.APP_FUNCTION,
+                )
+            self.asgi_app = wsgi_app_function
+            self.wsgi_app = None
+        elif self.app_type is None and wsgi_app_function is not None and self._is_asgi_app(wsgi_app_function):
+            self.app_type = "asgi"
+            self.asgi_app = wsgi_app_function
+            self.wsgi_app = None
+        else:
+            self.wsgi_app = ZappaWSGIMiddleware(wsgi_app_function)
+
+        # Import WebSocket handler module to populate the route registry.
+        # The module path is auto-detected at deploy time and written
+        # into zappa_settings.py as WEBSOCKET_HANDLER_MODULE.
+        # Cache text mimetypes tuple for binary support detection
+        self._text_mimetypes = DEFAULT_TEXT_MIMETYPES
+        additional_text_mimetypes = getattr(self.settings, "ADDITIONAL_TEXT_MIMETYPES", None)
+        if additional_text_mimetypes:
+            self._text_mimetypes += tuple(additional_text_mimetypes)
+
+        ws_module = getattr(self.settings, "WEBSOCKET_HANDLER_MODULE", None)
+        if ws_module:
+            try:
+                importlib.import_module(ws_module)
+            except ImportError:
+                logger.error(
+                    "Failed to import WEBSOCKET_HANDLER_MODULE '%s'. "
+                    "Verify the module is included in your deployment package.",
+                    ws_module,
+                )
+
+    def _get_boto_session(self):
+        """Return the configured boto3 session, or create a default one.
+        boto3 is imported lazily here since it's only needed for S3 operations
+        during cold start, not on the HTTP request hot path.
+        """
+        if self.session:
+            return self.session
+        import boto3
+
+        return boto3.Session()
 
     def load_remote_project_archive(self, project_zip_path):
         """
@@ -222,10 +281,34 @@ class LambdaHandler:
             # Download zip file from S3
             remote_bucket, remote_file = parse_s3_url(project_zip_path)
             s3 = boto_session.resource("s3")
-            archive_on_s3 = s3.Object(remote_bucket, remote_file).get()
+            from botocore.exceptions import ClientError
 
-            with tarfile.open(fileobj=archive_on_s3["Body"], mode="r|gz") as t:
-                t.extractall(project_folder)
+            try:
+                archive_on_s3 = s3.Object(remote_bucket, remote_file).get()
+            except ClientError as e:
+                if e.response.get("Error", {}).get("Code") not in ("NoSuchKey", "404"):
+                    raise
+                # Related: https://github.com/zappa/Zappa/issues/1475
+                stage = getattr(self.settings, "API_STAGE", "<stage>")
+                raise RuntimeError(
+                    f"slim_handler project archive not found: s3://{remote_bucket}/{remote_file}. "
+                    "The archive is downloaded on every cold start and must be retained while the stage is deployed. "
+                    f"Run `zappa update {stage}` to re-upload it."
+                ) from e
+
+            # Extract beside the project folder and rename into place, so a failed download
+            # leaves no partial project for the next invocation to load.
+            # The fixed name limits leftovers to one folder when the process is killed mid-extract (e.g. a timeout).
+            partial_folder = f"{project_folder}.partial"
+            shutil.rmtree(partial_folder, ignore_errors=True)
+            os.makedirs(partial_folder)
+            try:
+                with tarfile.open(fileobj=archive_on_s3["Body"], mode="r|gz") as t:
+                    t.extractall(partial_folder)
+            except BaseException:
+                shutil.rmtree(partial_folder, ignore_errors=True)
+                raise
+            os.rename(partial_folder, project_folder)
 
         # Add to project path
         sys.path.insert(0, project_folder)
@@ -341,8 +424,7 @@ class LambdaHandler:
         content["body"] = json.dumps(str(body), sort_keys=True, indent=4)
         return content
 
-    @staticmethod
-    def _process_response_body(response: Response, settings: ModuleType) -> Tuple[str, bool]:
+    def _process_response_body(self, response: Response, settings: ModuleType) -> Tuple[str, bool]:
         """
         Perform Response body encoding/decoding
 
@@ -360,17 +442,12 @@ class LambdaHandler:
         """
         encode_body_as_base64 = False
         if settings.BINARY_SUPPORT:
-            handle_as_text_mimetypes = DEFAULT_TEXT_MIMETYPES
-            additional_text_mimetypes = getattr(settings, "ADDITIONAL_TEXT_MIMETYPES", None)
-            if additional_text_mimetypes:
-                handle_as_text_mimetypes += tuple(additional_text_mimetypes)
-
             if response.headers.get("Content-Encoding"):  # Assume br/gzip/deflate/etc encoding
                 encode_body_as_base64 = True
 
             # werkzeug Response.mimetype: lowercase without parameters
             # https://werkzeug.palletsprojects.com/en/2.2.x/wrappers/#werkzeug.wrappers.Request.mimetype
-            elif not response.mimetype.startswith(handle_as_text_mimetypes):
+            elif not response.mimetype.startswith(self._text_mimetypes):
                 encode_body_as_base64 = True
 
         if encode_body_as_base64:
@@ -392,22 +469,18 @@ class LambdaHandler:
         if not callable(app):
             return False
         # If it's a class instance, check __call__
-        if hasattr(app, "__call__") and not inspect.isfunction(app) and not inspect.iscoroutinefunction(app):
+        if hasattr(app, "__call__") and not inspect.isfunction(app) and not is_coroutine_function(app):
             callable_obj = app.__call__
 
-        if asyncio.iscoroutinefunction(callable_obj):
+        if is_coroutine_function(callable_obj):
             try:
-                sig = inspect.signature(callable_obj)
-                # ASGI apps take 3 params: scope, receive, send
-                # Exclude 'self' for bound methods
-                params = [p for p in sig.parameters.values() if p.name != "self" and p.default is inspect.Parameter.empty]
-                return len(params) == 3
+                return accepts_asgi_arguments(inspect.signature(callable_obj))
             except (ValueError, TypeError):
                 pass
         return False
 
-    @staticmethod
     def _process_asgi_response_body(
+        self,
         response_body: bytes,
         response_headers: List[Tuple[bytes, bytes]],
         settings: ModuleType,
@@ -418,11 +491,6 @@ class LambdaHandler:
         """
         encode_body_as_base64 = False
         if settings.BINARY_SUPPORT:
-            handle_as_text_mimetypes = DEFAULT_TEXT_MIMETYPES
-            additional_text_mimetypes = getattr(settings, "ADDITIONAL_TEXT_MIMETYPES", None)
-            if additional_text_mimetypes:
-                handle_as_text_mimetypes += tuple(additional_text_mimetypes)
-
             # Check Content-Encoding header
             content_encoding = ""
             content_type = ""
@@ -438,7 +506,7 @@ class LambdaHandler:
             else:
                 # Extract mimetype (without parameters)
                 mimetype = content_type.split(";")[0].strip().lower() if content_type else ""
-                if mimetype and not mimetype.startswith(handle_as_text_mimetypes):
+                if mimetype and not mimetype.startswith(self._text_mimetypes):
                     encode_body_as_base64 = True
 
         if encode_body_as_base64:
@@ -494,7 +562,7 @@ class LambdaHandler:
         self, event: Dict[str, Any], context: Any, script_name: str, settings: ModuleType
     ) -> Dict[str, Any]:
         """Handle a v2 (HTTP API / Function URL) request via ASGI."""
-        time_start = datetime.datetime.now()
+        time_start = time.perf_counter()
 
         handler, scope = self._run_asgi_handler(event, context, script_name, settings)
 
@@ -519,9 +587,7 @@ class LambdaHandler:
                     response_headers[header_name] = header_value
 
         # Log the request
-        time_end = datetime.datetime.now()
-        delta = time_end - time_start
-        response_time_us = int(delta.total_seconds() * 1_000_000)
+        response_time_us = int((time.perf_counter() - time_start) * 1_000_000)
         self._log_asgi_request(scope, handler.status_code, len(handler.response_body), response_time_us)
 
         return {
@@ -536,7 +602,7 @@ class LambdaHandler:
         self, event: Dict[str, Any], context: Any, script_name: str, is_elb_context: bool, settings: ModuleType
     ) -> Dict[str, Any]:
         """Handle a v1 (REST API / ALB) request via ASGI."""
-        time_start = datetime.datetime.now()
+        time_start = time.perf_counter()
 
         handler, scope = self._run_asgi_handler(event, context, script_name, settings)
 
@@ -583,30 +649,38 @@ class LambdaHandler:
             zappa_returndict["multiValueHeaders"] = multi_headers
 
         # Log the request
-        time_end = datetime.datetime.now()
-        delta = time_end - time_start
-        response_time_us = int(delta.total_seconds() * 1_000_000)
+        response_time_us = int((time.perf_counter() - time_start) * 1_000_000)
         self._log_asgi_request(scope, handler.status_code, len(handler.response_body), response_time_us)
 
         return zappa_returndict
 
     def _log_asgi_request(self, scope: Dict[str, Any], status_code: int, content_length: int, response_time: int) -> None:
-        """Log an ASGI request in Common Log Format by building a minimal environ dict."""
-        headers = scope.get("headers", [])
+        """Log an ASGI request in Common Log Format.
 
-        # Build a minimal WSGI-like environ for the common_log function
+        Builds a minimal WSGI-like environ with only the keys that
+        ApacheNCSAFormatters.format_log actually reads, avoiding the
+        cost of decoding and inserting all ASGI headers into a dict.
+        """
+        # The log formatter only uses HTTP_REFERER and HTTP_USER_AGENT
+        # from headers — extract just those two instead of converting all.
+        referer = ""
+        user_agent = ""
+        for name, value in scope.get("headers", []):
+            header_name = name.decode("latin-1").lower()
+            if header_name == "referer":
+                referer = value.decode("latin-1")
+            elif header_name == "user-agent":
+                user_agent = value.decode("latin-1")
+
         environ: Dict[str, str] = {
             "REQUEST_METHOD": scope.get("method", "GET"),
             "PATH_INFO": scope.get("path", "/"),
             "QUERY_STRING": scope.get("query_string", b"").decode("latin-1"),
             "SERVER_PROTOCOL": f"HTTP/{scope.get('http_version', '1.1')}",
             "REMOTE_ADDR": scope.get("client", ("127.0.0.1", 0))[0],
+            "HTTP_REFERER": referer,
+            "HTTP_USER_AGENT": user_agent,
         }
-
-        for name, value in headers:
-            header_name = name.decode("latin-1")
-            wsgi_name = "HTTP_" + header_name.upper().replace("-", "_")
-            environ[wsgi_name] = value.decode("latin-1")
 
         response = _LogResponse(status_code, b"" if content_length == 0 else bytes(content_length))
         common_log(environ, response, response_time=response_time)
@@ -617,19 +691,17 @@ class LambdaHandler:
         Given a function and event context,
         detect signature and execute, returning any result.
         """
-        args, varargs, keywords, defaults, _, _, _ = inspect.getfullargspec(app_function)
+        # By the signature, not by catching TypeError: a TypeError raised inside the function
+        # must not run it again with fewer arguments.
+        args, varargs, *_ = inspect.getfullargspec(app_function)
         num_args = len(args)
         if num_args == 0:
-            result = app_function(event, context) if varargs else app_function()
-        elif num_args == 1:
-            result = app_function(event, context) if varargs else app_function(event)
-        elif num_args == 2:
-            result = app_function(event, context)
-        else:
-            raise RuntimeError(
-                "Function signature is invalid. Expected a function that accepts at most " "2 arguments or varargs."
-            )
-        return result
+            return app_function(event, context) if varargs else app_function()
+        if num_args == 1:
+            return app_function(event, context) if varargs else app_function(event)
+        if num_args == 2:
+            return app_function(event, context)
+        raise RuntimeError("Function signature is invalid. Expected a function that accepts at most 2 arguments or varargs.")
 
     def get_function_for_aws_event(self, record):
         """
@@ -639,14 +711,14 @@ class LambdaHandler:
         """
         if "s3" in record:
             if ":" in record["s3"]["configurationId"]:
-                return record["s3"]["configurationId"].split(":")[-1]
+                return [record["s3"]["configurationId"].split(":")[-1]]
 
         arn = None
         if "Sns" in record:
             try:
                 message = json.loads(record["Sns"]["Message"])
                 if message.get("command"):
-                    return message["command"]
+                    return [message["command"]]
             except ValueError:
                 pass
             arn = record["Sns"].get("TopicArn")
@@ -658,9 +730,15 @@ class LambdaHandler:
             arn = record["s3"]["bucket"]["arn"]
 
         if arn:
-            return self.settings.AWS_EVENT_MAPPING.get(arn)
+            value = self.settings.AWS_EVENT_MAPPING.get(arn)
+            if value is None:
+                return []
+            # Backward compat: old format stores a single string
+            if isinstance(value, str):
+                return [value]
+            return value
 
-        return None
+        return []
 
     def get_function_from_bot_intent_trigger(self, event):
         """
@@ -702,133 +780,8 @@ class LambdaHandler:
             for key in event["stageVariables"]:
                 os.environ[key] = event["stageVariables"][key]
 
-        # This is the result of a keep alive, recertify
-        # or scheduled event.
-        if event.get("detail-type") == "Scheduled Event":
-            whole_function = event["resources"][0].split("/")[-1].split("-")[-1]
-
-            # This is a scheduled function.
-            if "." in whole_function:
-                app_function = self.import_module_and_get_function(whole_function)
-
-                # Execute the function!
-                return self.run_function(app_function, event, context)
-
-            # Else, let this execute as it were.
-
-        # This is a direct command invocation.
-        elif event.get("command", None):
-            whole_function = event["command"]
-            app_function = self.import_module_and_get_function(whole_function)
-            result = self.run_function(app_function, event, context)
-            print("Result of %s:" % whole_function)
-            print(result)
-            return result
-
-        # This is a direct, raw python invocation.
-        # It's _extremely_ important we don't allow this event source
-        # to be overridden by unsanitized, non-admin user input.
-        elif event.get("raw_command", None):
-            raw_command = event["raw_command"]
-            exec(raw_command)
-            return
-
-        # This is a Django management command invocation.
-        elif event.get("manage", None):
-            from django.core import management
-
-            try:  # Support both for tests
-                from zappa.ext.django_zappa import get_django_wsgi
-            except ImportError:  # pragma: no cover
-                from django_zappa_app import get_django_wsgi
-
-            # Get the Django WSGI app from our extension
-            # We don't actually need the function,
-            # but we do need to do all of the required setup for it.
-            app_function = get_django_wsgi(self.settings.DJANGO_SETTINGS)
-
-            # Couldn't figure out how to get the value into stdout with StringIO..
-            # Read the log for now. :[]
-            management.call_command(*event["manage"].split(" "))
-            return {}
-
-        # This is an AWS-event triggered invocation.
-        elif event.get("Records", None):
-            records = event.get("Records")
-            result = None
-            whole_function = self.get_function_for_aws_event(records[0])
-            if whole_function:
-                app_function = self.import_module_and_get_function(whole_function)
-                result = self.run_function(app_function, event, context)
-                logger.debug(result)
-            else:
-                logger.error("Cannot find a function to process the triggered event.")
-            return result
-
-        # this is an AWS-event triggered from Lex bot's intent
-        elif event.get("bot"):
-            result = None
-            whole_function = self.get_function_from_bot_intent_trigger(event)
-            if whole_function:
-                app_function = self.import_module_and_get_function(whole_function)
-                result = self.run_function(app_function, event, context)
-                logger.debug(result)
-            else:
-                logger.error("Cannot find a function to process the triggered event.")
-            return result
-
-        # This is an API Gateway authorizer event
-        elif event.get("type") == "TOKEN":
-            whole_function = self.settings.AUTHORIZER_FUNCTION
-            if whole_function:
-                app_function = self.import_module_and_get_function(whole_function)
-                policy = self.run_function(app_function, event, context)
-                return policy
-            else:
-                logger.error("Cannot find a function to process the authorization request.")
-                raise Exception("Unauthorized")
-
-        # This is an AWS Cognito Trigger Event
-        elif event.get("triggerSource", None):
-            triggerSource = event.get("triggerSource")
-            whole_function = self.get_function_for_cognito_trigger(triggerSource)
-            result = event
-            if whole_function:
-                app_function = self.import_module_and_get_function(whole_function)
-                result = self.run_function(app_function, event, context)
-                logger.debug(result)
-            else:
-                logger.error("Cannot find a function to handle cognito trigger {}".format(triggerSource))
-            return result
-
-        # This is a CloudWatch event
-        # Related: https://github.com/Miserlou/Zappa/issues/1924
-        elif event.get("awslogs", None):
-            result = None
-            whole_function = "{}.{}".format(settings.APP_MODULE, settings.APP_FUNCTION)
-            app_function = self.import_module_and_get_function(whole_function)
-            if app_function:
-                result = self.run_function(app_function, event, context)
-                logger.debug("Result of %s:" % whole_function)
-                logger.debug(result)
-            else:
-                logger.error("Cannot find a function to process the triggered event.")
-            return result
-
-        # This is a WebSocket API Gateway event
-        elif event.get("requestContext", {}).get("eventType") in ("CONNECT", "DISCONNECT", "MESSAGE"):
-            from zappa.websocket import get_handler, validate_registry
-
-            validate_registry()
-            route_key = event["requestContext"].get("routeKey", "$default")
-            handler_fn = get_handler(route_key)
-            if handler_fn:
-                result = self.run_function(handler_fn, event, context)
-                return result if result is not None else {"statusCode": 200}
-            return {"statusCode": 200}
-
-        # This is an HTTP-protocol API Gateway event or Lambda url event with payload format version 2.0
-        elif "version" in event and event["version"] == "2.0":
+        # HTTP v2 (API Gateway HTTP API / Function URL) — checked first for hot-path performance
+        if "version" in event and event["version"] == "2.0":
             try:
                 # Determine if this is API Gateway v2 (has stage) or Function URL (no stage)
                 # API Gateway v2 includes stage in requestContext
@@ -864,7 +817,7 @@ class LambdaHandler:
                 if self.app_type == "asgi":
                     return self._handle_asgi_request_v2(event, context, script_name, settings)
 
-                time_start = datetime.datetime.now()
+                time_start = time.perf_counter()
 
                 environ = self._create_lambda_wsgi_environ(event, context, script_name, settings)
 
@@ -873,8 +826,9 @@ class LambdaHandler:
                 if is_custom_domain:
                     stage_prefix = f"/{stage}"
                     path_info = environ.get("PATH_INFO", "")
-                    if path_info.startswith(stage_prefix):
-                        environ["PATH_INFO"] = path_info[len(stage_prefix):] or "/"
+                    # On a path-segment boundary: stage "dev" must not eat the start of "/devices"
+                    if path_info == stage_prefix or path_info.startswith(f"{stage_prefix}/"):
+                        environ["PATH_INFO"] = path_info[len(stage_prefix) :] or "/"
 
                 # Execute the application
                 with Response.from_app(self.wsgi_app, environ) as response:
@@ -899,11 +853,9 @@ class LambdaHandler:
 
                     # Calculate the total response time,
                     # and log it in the Common Log format.
-                    time_end = datetime.datetime.now()
-                    delta = time_end - time_start
-                    response_time_us = int(delta.total_seconds() * 1_000_000)
-                    response.content = response.data
-                    common_log(environ, response, response_time=response_time_us)
+                    response_time_us = int((time.perf_counter() - time_start) * 1_000_000)
+                    log_response = _LogResponse(response_status_code, response.data)
+                    common_log(environ, log_response, response_time=response_time_us)
 
                     return {
                         "cookies": cookies,
@@ -915,31 +867,27 @@ class LambdaHandler:
             except Exception as e:
                 return self._handle_request_exception(event, context, e)
 
-        # Normal web app flow
-        try:
-            # Timing
-            time_start = datetime.datetime.now()
+        # HTTP v1 (REST API / ALB)
+        elif event.get("httpMethod", None):
+            try:
+                # Timing
+                time_start = time.perf_counter()
 
-            # This is a normal HTTP request
-            if event.get("httpMethod", None):
                 script_name = ""
                 is_elb_context = False
-                headers = merge_headers(event)
+                raw_headers = event.get("headers") or {}
                 if event.get("requestContext", None) and event["requestContext"].get("elb", None):
                     # Related: https://github.com/Miserlou/Zappa/issues/1715
                     # inputs/outputs for lambda loadbalancer
                     # https://docs.aws.amazon.com/elasticloadbalancing/latest/application/lambda-functions.html
                     is_elb_context = True
                     # host is lower-case when forwarded from ELB
-                    host = headers.get("host")
+                    host = raw_headers.get("host")
                     # TODO: pathParameters is a first-class citizen in apigateway but not available without
                     # some parsing work for ELB (is this parameter used for anything?)
                     event["pathParameters"] = ""
                 else:
-                    if headers:
-                        host = headers.get("Host")
-                    else:
-                        host = None
+                    host = raw_headers.get("Host")
                     logger.debug("host found: [{}]".format(host))
 
                     if host:
@@ -1001,15 +949,152 @@ class LambdaHandler:
 
                     # Calculate the total response time,
                     # and log it in the Common Log format.
-                    time_end = datetime.datetime.now()
-                    delta = time_end - time_start
-                    response_time_us = int(delta.total_seconds() * 1_000_000)  # convert to microseconds
-                    response.content = response.data
-                    common_log(environ, response, response_time=response_time_us)
+                    response_time_us = int((time.perf_counter() - time_start) * 1_000_000)
+                    log_response = _LogResponse(response.status_code, response.data)
+                    common_log(environ, log_response, response_time=response_time_us)
 
                     return zappa_returndict
-        except Exception as e:  # pragma: no cover
-            return self._handle_request_exception(event, context, e)
+            except Exception as e:  # pragma: no cover
+                return self._handle_request_exception(event, context, e)
+
+        # This is a WebSocket API Gateway event
+        elif event.get("requestContext", {}).get("eventType") in ("CONNECT", "DISCONNECT", "MESSAGE"):
+            from zappa.websocket import (
+                ENV_REQUEST_DOMAIN_NAME,
+                get_handler,
+                validate_registry,
+            )
+
+            rc = event["requestContext"]
+            os.environ[ENV_REQUEST_DOMAIN_NAME] = rc["domainName"]
+
+            validate_registry()
+            route_key = rc.get("routeKey", "$default")
+            handler_fn = get_handler(route_key)
+            if handler_fn:
+                result = self.run_function(handler_fn, event, context)
+                return result if result is not None else {"statusCode": 200}
+            return {"statusCode": 200}
+
+        # This is the result of a keep alive, recertify
+        # or scheduled event.
+        elif event.get("detail-type") == "Scheduled Event":
+            whole_function = event["resources"][0].split("/")[-1].split("-")[-1]
+
+            # Keep-warm is scheduled as handler.keep_warm_callback, but that
+            # module only exists when the zip-root handler.py copy is packaged.
+            # LambdaHandler construction already loaded the app. See #1469.
+            if whole_function.rsplit(".", 1)[-1] == "keep_warm_callback":
+                return
+
+            # This is a scheduled function.
+            if "." in whole_function:
+                app_function = self.import_module_and_get_function(whole_function)
+
+                # Execute the function!
+                return self.run_function(app_function, event, context)
+
+            # Recertify: initialization already done by singleton
+
+        # This is a direct command invocation.
+        elif event.get("command", None):
+            whole_function = event["command"]
+            app_function = self.import_module_and_get_function(whole_function)
+            result = self.run_function(app_function, event, context)
+            print("Result of %s:" % whole_function)
+            print(result)
+            return result
+
+        # This is a direct, raw python invocation.
+        # It's _extremely_ important we don't allow this event source
+        # to be overridden by unsanitized, non-admin user input.
+        elif event.get("raw_command", None):
+            raw_command = event["raw_command"]
+            exec(raw_command)
+            return
+
+        # This is a Django management command invocation.
+        elif event.get("manage", None):
+            from django.core import management
+
+            try:  # Support both for tests
+                from zappa.ext.django_zappa import get_django_wsgi
+            except ImportError:  # pragma: no cover
+                from django_zappa_app import get_django_wsgi
+
+            # Get the Django WSGI app from our extension
+            # We don't actually need the function,
+            # but we do need to do all of the required setup for it.
+            app_function = get_django_wsgi(self.settings.DJANGO_SETTINGS)
+
+            # Couldn't figure out how to get the value into stdout with StringIO..
+            # Read the log for now. :[]
+            management.call_command(*event["manage"].split(" "))
+            return {}
+
+        # This is an AWS-event triggered invocation.
+        elif event.get("Records", None):
+            records = event.get("Records")
+            result = None
+            functions = self.get_function_for_aws_event(records[0])
+            if functions:
+                for whole_function in functions:
+                    app_function = self.import_module_and_get_function(whole_function)
+                    result = self.run_function(app_function, event, context)
+                    logger.debug(result)
+            else:
+                logger.error("Cannot find a function to process the triggered event.")
+            return result
+
+        # this is an AWS-event triggered from Lex bot's intent
+        elif event.get("bot"):
+            result = None
+            whole_function = self.get_function_from_bot_intent_trigger(event)
+            if whole_function:
+                app_function = self.import_module_and_get_function(whole_function)
+                result = self.run_function(app_function, event, context)
+                logger.debug(result)
+            else:
+                logger.error("Cannot find a function to process the triggered event.")
+            return result
+
+        # This is an API Gateway authorizer event
+        elif event.get("type") == "TOKEN":
+            whole_function = self.settings.AUTHORIZER_FUNCTION
+            if whole_function:
+                app_function = self.import_module_and_get_function(whole_function)
+                policy = self.run_function(app_function, event, context)
+                return policy
+            else:
+                logger.error("Cannot find a function to process the authorization request.")
+                raise Exception("Unauthorized")
+
+        # This is an AWS Cognito Trigger Event
+        elif event.get("triggerSource", None):
+            triggerSource = event.get("triggerSource")
+            whole_function = self.get_function_for_cognito_trigger(triggerSource)
+            result = event
+            if whole_function:
+                app_function = self.import_module_and_get_function(whole_function)
+                result = self.run_function(app_function, event, context)
+                logger.debug(result)
+            else:
+                logger.error("Cannot find a function to handle cognito trigger {}".format(triggerSource))
+            return result
+
+        # This is a CloudWatch event
+        # Related: https://github.com/Miserlou/Zappa/issues/1924
+        elif event.get("awslogs", None):
+            result = None
+            whole_function = "{}.{}".format(settings.APP_MODULE, settings.APP_FUNCTION)
+            app_function = self.import_module_and_get_function(whole_function)
+            if app_function:
+                result = self.run_function(app_function, event, context)
+                logger.debug("Result of %s:" % whole_function)
+                logger.debug(result)
+            else:
+                logger.error("Cannot find a function to process the triggered event.")
+            return result
 
 
 def lambda_handler(event, context):  # pragma: no cover
