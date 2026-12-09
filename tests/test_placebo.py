@@ -471,6 +471,11 @@ class TestZappa(unittest.TestCase):
 
     @placebo_session
     def test_cli_aws(self, session):
+        # placebo replays the recorded ALB alias for any alias name; this stage has no minor version
+        patcher = mock.patch("zappa.core.Zappa.get_minor_version", return_value=None)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
         zappa_cli = ZappaCLI()
         zappa_cli.api_stage = "ttt888"
         zappa_cli.api_key_required = True
