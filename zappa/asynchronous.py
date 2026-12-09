@@ -96,6 +96,7 @@ from functools import update_wrapper, wraps
 import boto3
 
 from .utilities import (
+    MINOR_LAMBDA_ALIAS,
     get_topic_name,
     import_and_get_function,
     validate_json_serializable,
@@ -465,6 +466,16 @@ def task_sns(func):
     SNS-based task dispatcher. Functions the same way as task()
     """
     return task(func, service="sns")
+
+
+def task_minor(func):
+    """
+    Same as task(), but runs in the low-memory version of this same function,
+    which `zappa deploy/update` publishes when `minor_memory_size` is set.
+    For slow work that mostly waits on the network.
+    """
+    name = os.environ.get("AWS_LAMBDA_FUNCTION_NAME")
+    return task(func, remote_aws_lambda_function_name=name and f"{name}:{MINOR_LAMBDA_ALIAS}")
 
 
 ##

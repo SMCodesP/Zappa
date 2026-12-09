@@ -53,6 +53,27 @@ class TestZappa(unittest.TestCase):
         # s = SnsAsyncResponse()
         s = SnsAsyncResponse(arn="arn:abc:def", boto_session=boto_session)
 
+    def test_task_minor_invokes_the_minor_alias(self):
+        from zappa.asynchronous import task_minor
+
+        with mock.patch.dict(os.environ, {"AWS_LAMBDA_FUNCTION_NAME": "app-prod"}):
+
+            @task_minor
+            def wait_for_network(a):
+                return a
+
+            with mock.patch("zappa.asynchronous.LambdaAsyncResponse") as response:
+                with mock.patch.dict("zappa.asynchronous.ASYNC_CLASSES", {"lambda": response}):
+                    wait_for_network(1)
+            self.assertEqual(response.call_args.kwargs["lambda_function_name"], "app-prod:minor")
+
+        # Outside Lambda there is no function to invoke: it runs in place, like task()
+        @task_minor
+        def local(a):
+            return a
+
+        self.assertEqual(local(2), 2)
+
     def test_clients_are_created_lazily_and_cached(self):
         import zappa.asynchronous as asynchronous
 

@@ -3604,6 +3604,61 @@ class TestZappa(unittest.TestCase):
             ReservedConcurrentExecutions=5,
         )
 
+    def _minor_zappa(self, alias_version):
+        zappa_core = Zappa(boto_session=mock.MagicMock(), profile_name="test", aws_region="test", load_credentials=True)
+        client = zappa_core.lambda_client
+        client.get_function_configuration.return_value = {"MemorySize": 1024, "Timeout": 30}
+        client.publish_version.return_value = {"Version": "8"}
+        if alias_version is None:
+            error = {"Error": {"Code": "ResourceNotFoundException", "Message": "no alias"}}
+            client.get_alias.side_effect = botocore.exceptions.ClientError(error, "GetAlias")
+        else:
+            client.get_alias.return_value = {"FunctionVersion": alias_version}
+        return zappa_core, client
+
+    def test_publish_minor_version(self):
+        small = mock.call(FunctionName="abc", MemorySize=256, Timeout=900)
+        restored = mock.call(FunctionName="abc", MemorySize=1024, Timeout=30)
+
+        # First time: publishes with the small configuration, restores the function, creates the alias
+        zappa_core, client = self._minor_zappa(alias_version=None)
+        self.assertEqual(zappa_core.publish_minor_version("abc", memory_size=256, timeout=900), "8")
+        self.assertEqual(client.update_function_configuration.call_args_list, [small, restored])
+        client.create_alias.assert_called_once_with(FunctionName="abc", Name="minor", FunctionVersion="8")
+        client.delete_function.assert_not_called()
+
+        # Next deploys: moves the alias and deletes the version it pointed at
+        zappa_core, client = self._minor_zappa(alias_version="6")
+        zappa_core.publish_minor_version("abc", memory_size=256, timeout=900)
+        client.update_alias.assert_called_once_with(FunctionName="abc", Name="minor", FunctionVersion="8")
+        client.delete_function.assert_called_once_with(FunctionName="abc", Qualifier="6")
+
+        # A failed publish must not leave the function with the small memory
+        zappa_core, client = self._minor_zappa(alias_version="6")
+        client.publish_version.side_effect = RuntimeError("boom")
+        with self.assertRaises(RuntimeError):
+            zappa_core.publish_minor_version("abc", memory_size=256, timeout=900)
+        self.assertEqual(client.update_function_configuration.call_args_list, [small, restored])
+        client.update_alias.assert_not_called()
+
+    def test_minor_version_is_not_a_revision(self):
+        versions = {"Versions": [{"Version": v} for v in ("$LATEST", "5", "6", "7")]}
+
+        # Pruning keeps the version the alias points at ("6") and counts only the others
+        zappa_core, client = self._minor_zappa(alias_version="6")
+        client.list_versions_by_function.return_value = versions
+        zappa_core.update_lambda_function(bucket="test", function_name="abc", num_revisions=1)
+        client.delete_function.assert_called_once_with(FunctionName="abc", Qualifier="5")
+
+        # Rollback of one revision goes from "7" to "5", skipping "6"
+        zappa_core, client = self._minor_zappa(alias_version="6")
+        client.list_versions_by_function.return_value = versions
+        with mock.patch("zappa.core.requests.get") as get:
+            get.return_value.status_code = 200
+            zappa_core.rollback_lambda_function_version("abc", versions_back=1)
+        client.get_function.assert_called_once_with(FunctionName="function:abc:5")
+        self.assertFalse(zappa_core.rollback_lambda_function_version("abc", versions_back=2))
+
     @mock.patch("botocore.client")
     def test_update_lambda_concurrency(self, client):
         boto_mock = mock.MagicMock()

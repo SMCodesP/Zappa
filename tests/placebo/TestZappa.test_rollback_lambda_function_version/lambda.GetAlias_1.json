@@ -1,0 +1,13 @@
+{
+    "status_code": 404,
+    "data": {
+        "ResponseMetadata": {
+            "HTTPStatusCode": 404,
+            "RequestId": "8994c3fa-28f7-11e6-af9c-c96fcfc9a8ce"
+        },
+        "Error": {
+            "Message": "Cannot find alias arn: arn:aws:lambda:us-east-1:724336686645:function:django-helloworld-unicode:minor",
+            "Code": "ResourceNotFoundException"
+        }
+    }
+}

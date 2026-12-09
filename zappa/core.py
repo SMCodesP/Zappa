@@ -33,6 +33,7 @@ from tqdm import tqdm
 
 from .utilities import (
     DEFAULT_EFS_MOUNT_POINT,
+    MINOR_LAMBDA_ALIAS,
     add_event_source,
     conflicts_with_a_neighbouring_module,
     contains_python_files_or_subdirs,
@@ -1354,6 +1355,9 @@ class Zappa:
                 for version in versions["Versions"]:
                     versions_in_lambda.append(version["Version"])
             versions_in_lambda.remove("$LATEST")
+            minor_version = self.get_minor_version(function_name)
+            if minor_version in versions_in_lambda:  # an alias points at it: not a revision, and AWS refuses to delete it
+                versions_in_lambda.remove(minor_version)
             # Delete older revisions if their number exceeds the specified limit
             for version in versions_in_lambda[::-1][num_revisions:]:
                 self.lambda_client.delete_function(FunctionName=function_name, Qualifier=version)
@@ -1487,13 +1491,14 @@ class Zappa:
         ):
             raise NotImplementedError("Zappa's rollback functionality is not available for Docker based deployments")
 
-        # Take into account $LATEST
-        if len(response["Versions"]) < versions_back + 1:
+        # $LATEST and the minor version are not revisions of the code
+        skip = ("$LATEST", self.get_minor_version(function_name))
+        revisions = [int(revision["Version"]) for revision in response["Versions"] if revision["Version"] not in skip]
+        revisions.sort(reverse=True)
+
+        if len(revisions) <= versions_back:
             logger.warning(f"We do not have {versions_back} revisions. Aborting")
             return False
-
-        revisions = [int(revision["Version"]) for revision in response["Versions"] if revision["Version"] != "$LATEST"]
-        revisions.sort(reverse=True)
 
         response = self.lambda_client.get_function(
             FunctionName="function:{}:{}".format(function_name, revisions[versions_back])
@@ -1509,6 +1514,52 @@ class Zappa:
         )  # pragma: no cover
 
         return response["FunctionArn"]
+
+    def get_minor_version(self, function_name):
+        """
+        Version the minor alias points at, or None when the function has no minor version.
+        """
+        try:
+            return self.lambda_client.get_alias(FunctionName=function_name, Name=MINOR_LAMBDA_ALIAS)["FunctionVersion"]
+        except botocore.exceptions.ClientError as e:
+            if "ResourceNotFoundException" not in e.response["Error"]["Code"]:
+                raise
+            return None
+
+    def publish_minor_version(self, function_name, memory_size, timeout):
+        """
+        Publish a version of the function with less memory and point the minor alias at it,
+        so @task_minor can run slow, network-bound work cheaply in the same function.
+        Returns the published version.
+        """
+        waiter = self.lambda_client.get_waiter("function_updated")
+
+        def wait():  # poll every 1s instead of 5s ($LATEST runs with the minor memory while we wait), same 300s limit
+            waiter.wait(FunctionName=function_name, WaiterConfig={"Delay": 1, "MaxAttempts": 300})
+
+        wait()
+        current = self.lambda_client.get_function_configuration(FunctionName=function_name)
+        previous = self.get_minor_version(function_name)
+
+        # A version freezes the configuration $LATEST has when it is published.
+        self.lambda_client.update_function_configuration(FunctionName=function_name, MemorySize=memory_size, Timeout=timeout)
+        try:
+            wait()
+            version = self.lambda_client.publish_version(FunctionName=function_name)["Version"]
+        finally:
+            self.lambda_client.update_function_configuration(
+                FunctionName=function_name, MemorySize=current["MemorySize"], Timeout=current["Timeout"]
+            )
+            wait()
+
+        alias = dict(FunctionName=function_name, Name=MINOR_LAMBDA_ALIAS, FunctionVersion=version)
+        if previous is None:
+            self.lambda_client.create_alias(**alias)
+        else:
+            self.lambda_client.update_alias(**alias)
+            if previous != version:
+                self.lambda_client.delete_function(FunctionName=function_name, Qualifier=previous)
+        return version
 
     def wait_until_lambda_function_is_active(self, function_name):
         """

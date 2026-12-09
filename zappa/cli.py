@@ -938,6 +938,8 @@ class ZappaCLI:
 
             self.lambda_arn = self.zappa.create_lambda_function(**kwargs)
 
+        self.publish_minor()
+
         # Schedule events for this deployment
         self.schedule()
 
@@ -1209,6 +1211,8 @@ class ZappaCLI:
             wait=False,
         )
 
+        self.publish_minor()
+
         # Finally, delete the local copy our zip package
         if not source_zip and not no_upload and not docker_image_uri:
             if self.stage_config.get("delete_local_zip", True):
@@ -1326,7 +1330,17 @@ class ZappaCLI:
         print("Rolling back..")
 
         self.zappa.rollback_lambda_function_version(self.lambda_name, versions_back=revision)
+        self.publish_minor()
         print("Done!")
+
+    def publish_minor(self):
+        """
+        Publish the low-memory version that runs @task_minor, when `minor_memory_size` is set.
+        """
+        if self.minor_memory_size:
+            self.zappa.publish_minor_version(
+                self.lambda_name, memory_size=self.minor_memory_size, timeout=self.minor_timeout_seconds
+            )
 
     def tail(
         self,
@@ -2648,6 +2662,8 @@ class ZappaCLI:
                 mount_paths.add(efs["LocalMountPath"])
 
         self.memory_size = self.stage_config.get("memory_size", 512)
+        self.minor_memory_size = self.stage_config.get("minor_memory_size")
+        self.minor_timeout_seconds = self.stage_config.get("minor_timeout_seconds", 900)
         self.ephemeral_storage = self.stage_config.get("ephemeral_storage", {"Size": 512})
 
         # Validate ephemeral storage structure and size

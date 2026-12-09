@@ -70,6 +70,9 @@ DEFAULT_TEXT_MIMETYPES = (
 # Default EFS mount point for Lambda (no trailing slash - AWS requires /mnt/[a-zA-Z0-9-_.]+)
 DEFAULT_EFS_MOUNT_POINT = "/mnt/efs"
 
+# Alias of the low-memory version that runs @task_minor (see `minor_memory_size`).
+MINOR_LAMBDA_ALIAS = "minor"
+
 
 def copytree(
     src: Path,

@@ -928,6 +928,27 @@ def make_pie():
 If those task() parameters were not used, then EC2 would execute the function locally. These same
 `remote_aws_lambda_function_name` and `remote_aws_region` arguments can be used on the zappa.asynchronous.run() function as well.
 
+### Low-memory Tasks
+
+Lambda bills memory multiplied by time, so a task that mostly waits on the network (a slow external API, a sync job)
+costs the full `memory_size` while doing nothing. Set `minor_memory_size` in your stage and decorate those tasks
+with `task_minor`:
+
+```python
+from zappa.asynchronous import task_minor
+
+@task_minor
+def sync_vehicles():
+    """ Mostly waits for a slow API """
+```
+
+`zappa deploy`, `update` and `rollback` then publish a second version of the same function with that memory (and
+`minor_timeout_seconds`, default 900) behind the `minor` alias, and `task_minor` invokes that alias. It is the same
+function, code and environment variables. Less memory also means less CPU, so keep CPU-bound tasks on `task`.
+
+A version freezes the configuration the function has when it is published, so on every deploy the function itself
+runs with `minor_memory_size` for a few seconds. Pick a value your application can still boot with.
+
 ### Restrictions
 
 The following restrictions to this feature apply:
@@ -1133,6 +1154,8 @@ to change Zappa's behavior. Use these at your own risk!
         "log_level": "DEBUG", // Set the Zappa log level. Can be one of CRITICAL, ERROR, WARNING, INFO and DEBUG. Default: DEBUG
         "manage_roles": true, // Have Zappa automatically create and define IAM execution roles and policies. Default true. If false, you must define your own IAM Role and role_name setting.
         "memory_size": 512, // Lambda function memory in MB. Default 512.
+        "minor_memory_size": null, // Memory in MB of the low-memory version that runs `@task_minor` tasks. If absent, that version is not published.
+        "minor_timeout_seconds": 900, // Maximum lifespan of the low-memory version (default 900).
         "ephemeral_storage": { "Size": 512 }, // Lambda function ephemeral_storage size in MB, Default 512, Max 10240
         "efs_config": [{ "Arn": "arn:aws:elasticfilesystem:...:access-point/fsap-...", "LocalMountPath": "/mnt/data" }], // Optional EFS configuration. See EFS section for details.
         "num_retained_versions":null, // Indicates the number of old versions to retain for the lambda. If absent, keeps all the versions of the function.
