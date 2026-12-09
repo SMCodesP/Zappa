@@ -1329,8 +1329,8 @@ class ZappaCLI:
 
         print("Rolling back..")
 
-        self.zappa.rollback_lambda_function_version(self.lambda_name, versions_back=revision)
-        self.publish_minor()
+        if self.zappa.rollback_lambda_function_version(self.lambda_name, versions_back=revision):
+            self.publish_minor()
         print("Done!")
 
     def publish_minor(self):
@@ -2663,6 +2663,8 @@ class ZappaCLI:
 
         self.memory_size = self.stage_config.get("memory_size", 512)
         self.minor_memory_size = self.stage_config.get("minor_memory_size")
+        if self.minor_memory_size and self.minor_memory_size >= self.memory_size:
+            raise ClickException("minor_memory_size must be smaller than memory_size.")
         self.minor_timeout_seconds = self.stage_config.get("minor_timeout_seconds", 900)
         self.ephemeral_storage = self.stage_config.get("ephemeral_storage", {"Size": 512})
 

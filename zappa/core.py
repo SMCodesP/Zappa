@@ -1547,9 +1547,19 @@ class Zappa:
             wait()
             version = self.lambda_client.publish_version(FunctionName=function_name)["Version"]
         finally:
-            self.lambda_client.update_function_configuration(
-                FunctionName=function_name, MemorySize=current["MemorySize"], Timeout=current["Timeout"]
-            )
+            try:
+                wait()  # Lambda refuses the restore while the previous update is still in progress
+            except botocore.exceptions.WaiterError:
+                pass
+            try:
+                self.lambda_client.update_function_configuration(
+                    FunctionName=function_name, MemorySize=current["MemorySize"], Timeout=current["Timeout"]
+                )
+            except Exception:
+                logger.error(
+                    f"{function_name} was left with {memory_size} MB and a {timeout}s timeout. Run `zappa update` again."
+                )
+                raise
             wait()
 
         alias = dict(FunctionName=function_name, Name=MINOR_LAMBDA_ALIAS, FunctionVersion=version)

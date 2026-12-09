@@ -3641,6 +3641,14 @@ class TestZappa(unittest.TestCase):
         self.assertEqual(client.update_function_configuration.call_args_list, [small, restored])
         client.update_alias.assert_not_called()
 
+        # Nor a wait that fails or is interrupted while the small configuration is being applied
+        zappa_core, client = self._minor_zappa(alias_version="6")
+        timeout = botocore.exceptions.WaiterError("function_updated", "Max attempts exceeded", {})
+        client.get_waiter.return_value.wait.side_effect = [None, timeout, timeout, None]
+        with self.assertRaises(botocore.exceptions.WaiterError):
+            zappa_core.publish_minor_version("abc", memory_size=256, timeout=900)
+        self.assertEqual(client.update_function_configuration.call_args_list, [small, restored])
+
     def test_minor_version_is_not_a_revision(self):
         versions = {"Versions": [{"Version": v} for v in ("$LATEST", "5", "6", "7")]}
 

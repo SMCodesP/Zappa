@@ -947,7 +947,14 @@ def sync_vehicles():
 function, code and environment variables. Less memory also means less CPU, so keep CPU-bound tasks on `task`.
 
 A version freezes the configuration the function has when it is published, so on every deploy the function itself
-runs with `minor_memory_size` for a few seconds. Pick a value your application can still boot with.
+runs with `minor_memory_size` (and `minor_timeout_seconds`) for a few seconds, and its warm containers are recycled
+two extra times. Pick a value your application can still serve requests with. If a deploy is killed in that window,
+run `zappa update` again to restore the function.
+
+The minor version also freezes the code and the environment variables: anything published outside of
+`zappa deploy/update/rollback` (console, `aws lambda update-function-code`) does not reach it until the next update.
+In a stage without `minor_memory_size` there is no `minor` alias and `task_minor` behaves like `task`.
+Both versions share the function's reserved concurrency.
 
 ### Restrictions
 

@@ -94,6 +94,7 @@ import uuid
 from functools import update_wrapper, wraps
 
 import boto3
+from botocore.exceptions import ClientError
 
 from .utilities import (
     MINOR_LAMBDA_ALIAS,
@@ -468,14 +469,36 @@ def task_sns(func):
     return task(func, service="sns")
 
 
-def task_minor(func):
+def task_minor(*args, **kwargs):
     """
     Same as task(), but runs in the low-memory version of this same function,
     which `zappa deploy/update` publishes when `minor_memory_size` is set.
     For slow work that mostly waits on the network.
     """
-    name = os.environ.get("AWS_LAMBDA_FUNCTION_NAME")
-    return task(func, remote_aws_lambda_function_name=name and f"{name}:{MINOR_LAMBDA_ALIAS}")
+
+    def func_wrapper(func):
+        plain = task(func, **kwargs)
+        name = os.environ.get("AWS_LAMBDA_FUNCTION_NAME")
+        if not name:
+            return plain
+        minor = task(func, **kwargs, remote_aws_lambda_function_name=f"{name}:{MINOR_LAMBDA_ALIAS}")
+
+        @wraps(func)
+        def _run_minor(*args, **kwargs):
+            try:
+                return minor(*args, **kwargs)
+            except ClientError as e:
+                if e.response["Error"]["Code"] != "ResourceNotFoundException":
+                    raise
+                # No minor version in this stage (no `minor_memory_size`, or not published yet):
+                # run with the full memory rather than lose the task.
+                return plain(*args, **kwargs)
+
+        _run_minor.service = plain.service
+        _run_minor.sync = func  # what run_message calls when the task arrives
+        return _run_minor
+
+    return func_wrapper(args[0]) if len(args) == 1 and callable(args[0]) else func_wrapper
 
 
 ##

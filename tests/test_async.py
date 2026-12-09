@@ -3,6 +3,7 @@ import unittest
 
 import boto3
 import mock
+from botocore.exceptions import ClientError
 
 try:
     from mock import patch
@@ -62,10 +63,23 @@ class TestZappa(unittest.TestCase):
             def wait_for_network(a):
                 return a
 
+            @task_minor(capture_response=True)
+            def with_arguments(a):
+                return a
+
             with mock.patch("zappa.asynchronous.LambdaAsyncResponse") as response:
                 with mock.patch.dict("zappa.asynchronous.ASYNC_CLASSES", {"lambda": response}):
                     wait_for_network(1)
-            self.assertEqual(response.call_args.kwargs["lambda_function_name"], "app-prod:minor")
+                    self.assertEqual(response.call_args.kwargs["lambda_function_name"], "app-prod:minor")
+                    with_arguments(1)
+                    self.assertTrue(response.call_args.kwargs["capture_response"])
+
+                    # A stage without the alias runs the task in the function itself instead of losing it
+                    error = {"Error": {"Code": "ResourceNotFoundException", "Message": "no alias"}}
+                    response.return_value.send.side_effect = [ClientError(error, "Invoke"), "sent"]
+                    self.assertEqual(wait_for_network(1), "sent")
+                    self.assertEqual(response.call_args.kwargs["lambda_function_name"], "app-prod")
+            self.assertEqual(wait_for_network.sync(3), 3)
 
         # Outside Lambda there is no function to invoke: it runs in place, like task()
         @task_minor
