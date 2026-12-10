@@ -87,6 +87,7 @@ Discussion of this comes from:
 
 import inspect
 import json
+import logging
 import os
 import threading
 import time
@@ -107,6 +108,8 @@ try:
     from zappa_settings import ASYNC_RESPONSE_TABLE
 except ImportError:
     ASYNC_RESPONSE_TABLE = None
+
+logger = logging.getLogger(__name__)
 
 # Clients are created on first use and then kept warm. Creating all four at import
 # time added ~0.15s to every Lambda cold start, even for functions that never
@@ -320,11 +323,19 @@ def run_message(message):
             },
         )
 
-    func = import_and_get_task(message["task_path"])
-    if hasattr(func, "sync"):
-        response = func.sync(*message["args"], **message["kwargs"])
-    else:
-        response = func(*message["args"], **message["kwargs"])
+    time_start = time.perf_counter()
+    ok = False
+    try:
+        func = import_and_get_task(message["task_path"])
+        if hasattr(func, "sync"):
+            response = func.sync(*message["args"], **message["kwargs"])
+        else:
+            response = func(*message["args"], **message["kwargs"])
+        ok = True
+    finally:
+        # One line per task for CloudWatch: no args/kwargs, they may hold personal data.
+        duration_ms = round((time.perf_counter() - time_start) * 1000, 1)
+        logger.info(json.dumps({"type": "task", "task_path": message["task_path"], "duration_ms": duration_ms, "ok": ok}))
 
     if message.get("capture_response", False):
         _get_client("dynamodb").update_item(

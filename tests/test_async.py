@@ -1,3 +1,4 @@
+import json
 import os
 import unittest
 
@@ -16,6 +17,7 @@ from zappa.asynchronous import (
     SnsAsyncResponse,
     get_func_task_path,
     import_and_get_task,
+    run_message,
 )
 from zappa.utilities import UnserializableJsonError
 
@@ -87,6 +89,29 @@ class TestZappa(unittest.TestCase):
             return a
 
         self.assertEqual(local(2), 2)
+
+    def test_run_message_logs_task_path_and_duration_without_arguments(self):
+        message = {"task_path": "tests.test_async.sum", "args": [["secret"]], "kwargs": {"start": "secret"}}
+        with patch("zappa.asynchronous.import_and_get_task", return_value=lambda *args, **kwargs: "done"):
+            with self.assertLogs("zappa.asynchronous", level="INFO") as logs:
+                self.assertEqual(run_message(message), "done")
+        self.assertEqual(len(logs.records), 1)
+        entry = json.loads(logs.records[0].getMessage())
+        self.assertEqual(set(entry), {"type", "task_path", "duration_ms", "ok"})
+        self.assertEqual((entry["type"], entry["task_path"], entry["ok"]), ("task", "tests.test_async.sum", True))
+        self.assertGreaterEqual(entry["duration_ms"], 0)
+        self.assertNotIn("secret", logs.output[0])
+
+    def test_run_message_logs_failed_task_and_reraises(self):
+        def broken(*args, **kwargs):
+            raise ValueError("boom")
+
+        message = {"task_path": "tests.test_async.broken", "args": [], "kwargs": {}}
+        with patch("zappa.asynchronous.import_and_get_task", return_value=broken):
+            with self.assertLogs("zappa.asynchronous", level="INFO") as logs:
+                with self.assertRaises(ValueError):
+                    run_message(message)
+        self.assertEqual(json.loads(logs.records[0].getMessage())["ok"], False)
 
     def test_clients_are_created_lazily_and_cached(self):
         import zappa.asynchronous as asynchronous
