@@ -2012,7 +2012,20 @@ class Zappa:
                     # Authorization reaches the origin only through the cache policy.
                     "HeadersConfig": {
                         "HeaderBehavior": "whitelist",
-                        "Headers": {"Quantity": 3, "Items": ["Authorization", "Origin", "X-Forwarded-Host"]},
+                        # The tenant headers keep one organization's cached answer from reaching another.
+                        "Headers": {
+                            "Quantity": 8,
+                            "Items": [
+                                "Authorization",
+                                "Origin",
+                                "X-Forwarded-Host",
+                                "X-Organization",
+                                "X-Mult-Organization",
+                                "X-MW-Organization",
+                                "X-Organization-Id",
+                                "ApiKey",
+                            ],
+                        },
                     },
                     "CookiesConfig": {"CookieBehavior": "all"},
                     "QueryStringsConfig": {"QueryStringBehavior": "all"},
