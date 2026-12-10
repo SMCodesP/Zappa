@@ -708,6 +708,14 @@ class TestZappa(unittest.TestCase):
             self.assertNotIn("s3cret", "\n".join(logs.output))
             self.assertNotIn("x-zappa-function-url-secret", event["headers"])
 
+            # Visitor IP comes from CloudFront, never from the X-Forwarded-For the visitor wrote.
+            for viewer, ip in (("203.0.113.9:4711", "203.0.113.9"), ("2001:db8::1:4711", "2001:db8::1")):
+                event = self._function_url_event(
+                    **{"x-zappa-function-url-secret": "s3cret", "x-forwarded-for": "1.2.3.4", "cloudfront-viewer-address": viewer}
+                )
+                lh.handler(event, None)
+                self.assertEqual(event["headers"]["x-forwarded-for"], ip)
+
             # During a rotation the env holds "new,old" and both pass.
             with patch.dict(os.environ, {"ZAPPA_FUNCTION_URL_SECRET": "new,s3cret"}):
                 for sent in ("new", "s3cret"):

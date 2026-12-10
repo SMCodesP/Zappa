@@ -799,6 +799,10 @@ class LambdaHandler:
             # The Function URL only accepts its own Host; CloudFront sends the visitor's in X-Forwarded-Host.
             if headers.get("x-forwarded-host"):
                 headers["host"] = headers["x-forwarded-host"]
+            # The Function URL keeps only the first X-Forwarded-For item, which the visitor writes.
+            # CloudFront-Viewer-Address ("ip:port") is set by CloudFront and cannot be forged.
+            if headers.get("cloudfront-viewer-address"):
+                headers["x-forwarded-for"] = headers["cloudfront-viewer-address"].rsplit(":", 1)[0].strip("[]")
 
         # If in DEBUG mode, log all raw incoming events.
         if settings.DEBUG:
