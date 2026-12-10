@@ -828,6 +828,7 @@ class ZappaCLI:
         Package your project, upload it to S3, register the Lambda function
         and create the API Gateway routes.
         """
+        self.check_function_url_support()
 
         if docker_image_uri:
             self._check_docker_settings_conflicts()
@@ -1082,6 +1083,7 @@ class ZappaCLI:
         """
         Repackage and update the function code.
         """
+        self.check_function_url_support()
 
         if docker_image_uri:
             self._check_docker_settings_conflicts()
@@ -1915,6 +1917,12 @@ class ZappaCLI:
         # TODO: S3/SQS/etc. type events?
 
         return True
+
+    def check_function_url_support(self):
+        """Fail before touching AWS: older botocore cannot restrict the public invoke permission to the Function URL."""
+        members = botocore.session.get_session().get_service_model("lambda").operation_model("AddPermission").input_shape.members
+        if self.use_function_url and "InvokedViaFunctionUrl" not in members:
+            raise ClickException("function_url_enabled needs boto3/botocore >= 1.40.50 (found {}).".format(botocore.__version__))
 
     def check_stage_name(self, stage_name):
         """
