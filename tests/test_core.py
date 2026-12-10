@@ -357,6 +357,33 @@ class TestZappa(unittest.TestCase):
         legacy_only_filename = "somepackage-1.0.0-cp313-cp313-manylinux2014_x86_64.whl"
         self.assertIsNotNone(pattern.match(legacy_only_filename))
 
+    def test_manylinux_abi3_wheel_filename_match(self):
+        """abi3 wheels must match with legacy (manylinux2014), PEP 600 and combined platform tags, in any order."""
+        from zappa.core import build_manylinux_wheel_file_match_pattern
+
+        wheels = {
+            # legacy tag only
+            "protobuf-6.33.1-cp39-abi3-manylinux2014_{arch}.whl": True,
+            "cryptography-3.4.8-cp36-abi3-manylinux2010_{arch}.whl": True,
+            # legacy first (sorted, PEP 425) and PEP 600 first
+            "cryptography-46.0.3-cp311-abi3-manylinux2014_{arch}.manylinux_2_17_{arch}.whl": True,
+            "cryptography-41.0.7-cp37-abi3-manylinux_2_17_{arch}.manylinux2014_{arch}.whl": True,
+            # PEP 600 only
+            "cryptography-46.0.3-cp311-abi3-manylinux_2_28_{arch}.whl": True,
+            # not usable: abi3 built for a newer Python, musl, another architecture
+            "cryptography-46.0.3-cp312-abi3-manylinux_2_28_{arch}.whl": False,
+            "cryptography-46.0.3-cp311-abi3-musllinux_1_2_{arch}.whl": False,
+            "protobuf-6.33.1-cp39-abi3-manylinux2014_s390x.whl": False,
+        }
+        for architecture, arch in (("x86_64", "x86_64"), ("arm64", "aarch64")):
+            pattern = build_manylinux_wheel_file_match_pattern("python3.11", architecture)
+            for template, expected in wheels.items():
+                filename = template.format(arch=arch)
+                with self.subTest(architecture=architecture, filename=filename):
+                    self.assertEqual(pattern.match(filename) is not None, expected)
+        other_arch = build_manylinux_wheel_file_match_pattern("python3.11", "x86_64")
+        self.assertIsNone(other_arch.match("protobuf-6.33.1-cp39-abi3-manylinux2014_aarch64.whl"))
+
     def test_verify_downloaded_manylinux_wheel(self):
         z = Zappa(runtime="python3.10")
         cached_wheels_dir = Path(tempfile.gettempdir()) / "cached_wheels"

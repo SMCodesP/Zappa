@@ -184,13 +184,7 @@ def build_manylinux_wheel_file_match_pattern(runtime: str, architecture: str) ->
     # -- make sure cp3XX version is <= to the runtime version (runtime_minor_version)
     minimum_minor_version = 5
     abi_valid_python_minor_versions = [str(i) for i in range(minimum_minor_version, int(runtime_minor_version) + 1)]
-    manylinux_suffixes = [r"_\d+_\d+", r"manylinux_\d+_\d+"]
-    manylinux_suffixes.extend(manylinux_legacy_tags)
-    manylinux_wheel_abi3_file_match = (
-        # rf'^.*cp3.-abi3-manylinux({"|".join(manylinux_suffixes)})_({"|".join(valid_platform_tags)}).whl$'
-        rf'^.*cp3({"|".join(abi_valid_python_minor_versions)})-abi3-'
-        rf'manylinux(({"|".join(manylinux_suffixes)})_({"|".join(valid_platform_tags)})(\.|))+.whl$'
-    )
+    manylinux_wheel_abi3_file_match = rf'^.*cp3({"|".join(abi_valid_python_minor_versions)})-abi3-{platform_tags}\.whl$'
     combined_match_pattern = rf"({manylinux_wheel_file_match})|({manylinux_wheel_abi3_file_match})"
     manylinux_wheel_file_match_pattern = re.compile(combined_match_pattern)
     return manylinux_wheel_file_match_pattern
@@ -545,10 +539,10 @@ class Zappa:
 
         def splitpath(path):
             parts = []
-            (path, tail) = os.path.split(path)
+            path, tail = os.path.split(path)
             while path and tail:
                 parts.append(tail)
-                (path, tail) = os.path.split(path)
+                path, tail = os.path.split(path)
             parts.append(os.path.join(path, tail))
             return list(map(os.path.normpath, parts))[::-1]
 
