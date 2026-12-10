@@ -4751,6 +4751,21 @@ class TestZappa(unittest.TestCase):
         boto_mock.client().delete_function_concurrency.assert_not_called()
 
     @mock.patch("botocore.client")
+    def test_update_lambda_function_sends_architecture(self, client):
+        boto_mock = mock.MagicMock()
+        zappa_core = Zappa(
+            boto_session=boto_mock,
+            profile_name="test",
+            aws_region="test",
+            load_credentials=True,
+            architecture="arm64",
+        )
+        zappa_core.update_lambda_function(bucket="test", function_name="abc", s3_key="pkg.zip")
+        boto_mock.client().update_function_code.assert_called_with(
+            FunctionName="abc", Publish=True, Architectures=["arm64"], S3Bucket="test", S3Key="pkg.zip"
+        )
+
+    @mock.patch("botocore.client")
     def test_delete_lambda_concurrency(self, client):
         boto_mock = mock.MagicMock()
         zappa_core = Zappa(

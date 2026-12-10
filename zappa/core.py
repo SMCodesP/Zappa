@@ -1358,11 +1358,15 @@ class Zappa:
         kwargs = dict(FunctionName=function_name, Publish=publish)
         if docker_image_uri:
             kwargs["ImageUri"] = docker_image_uri
-        elif local_zip:
-            kwargs["ZipFile"] = local_zip
         else:
-            kwargs["S3Bucket"] = bucket
-            kwargs["S3Key"] = s3_key
+            # The package was built for self.architecture; without this an x86_64 function
+            # keeps its architecture and loads arm64 binaries (and vice versa).
+            kwargs["Architectures"] = [self.architecture]
+            if local_zip:
+                kwargs["ZipFile"] = local_zip
+            else:
+                kwargs["S3Bucket"] = bucket
+                kwargs["S3Key"] = s3_key
 
         response = self.lambda_client.update_function_code(**kwargs)
         resource_arn = response["FunctionArn"]
