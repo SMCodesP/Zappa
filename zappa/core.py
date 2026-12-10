@@ -2065,7 +2065,14 @@ class Zappa:
             .get("Environment", {})
             .get("Variables", {})
         )
-        origin_secret = origin_secret or variables.get(FUNCTION_URL_SECRET_ENV) or secrets.token_urlsafe(32)
+        # The env may hold "new,old" while a rotation propagates; the first one is the current secret.
+        origin_secret = origin_secret or variables.get(FUNCTION_URL_SECRET_ENV, "").split(",")[0] or secrets.token_urlsafe(32)
+
+        def set_secret_env(value):
+            if variables.get(FUNCTION_URL_SECRET_ENV) != value:
+                self.lambda_client.update_function_configuration(
+                    FunctionName=function_name, Environment={"Variables": {**variables, FUNCTION_URL_SECRET_ENV: value}}
+                )
 
         NULL_CONFIG = {"Quantity": 0, "Items": []}
 
@@ -2153,6 +2160,18 @@ class Zappa:
             id = distributions[0]["Id"]
             distribution = self.cloudfront_client.get_distribution(Id=id)
             new_config = distribution["Distribution"]["DistributionConfig"]
+            sent_secret = next(
+                (
+                    header["HeaderValue"]
+                    for origin in new_config["Origins"]["Items"]
+                    for header in origin.get("CustomHeaders", {}).get("Items", [])
+                    if header["HeaderName"] == FUNCTION_URL_SECRET_HEADER
+                ),
+                None,
+            )
+            if sent_secret and sent_secret != origin_secret:
+                # Rotation: accept both while the edges switch; the next certify retires the old one.
+                set_secret_env("{},{}".format(origin_secret, sent_secret))
             new_config.update(config)
 
             response = self.cloudfront_client.update_distribution(
@@ -2163,12 +2182,13 @@ class Zappa:
                     function_url_domains
                 )
             )
+            if not sent_secret:
+                # Made by an older Zappa, already serving: require the secret only once every edge sends it.
+                print("waiting for the cloudfront distribution to be deployed before requiring its secret..")
+                self.cloudfront_client.get_waiter("distribution_deployed").wait(Id=id)
 
-        # After the distribution, so CloudFront already sends the secret the function starts to require.
-        if variables.get(FUNCTION_URL_SECRET_ENV) != origin_secret:
-            self.lambda_client.update_function_configuration(
-                FunctionName=function_name, Environment={"Variables": {**variables, FUNCTION_URL_SECRET_ENV: origin_secret}}
-            )
+        if not distributions or sent_secret in (None, origin_secret):
+            set_secret_env(origin_secret)
         return response["Distribution"]["DomainName"]
 
     ##

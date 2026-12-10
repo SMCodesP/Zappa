@@ -2899,7 +2899,15 @@ class ZappaCLI:
 
         default_function_url_config = {
             "authorizer": "NONE",
-            "cors": None,  # the app (e.g. django-cors-headers) answers CORS; the Function URL would add its own on top
+            # "cors": null in function_url_config turns the Function URL's CORS off (and removes it on update).
+            "cors": {
+                "allowedOrigins": ["*"],
+                "allowedHeaders": ["*"],
+                "allowedMethods": ["*"],
+                "allowCredentials": False,
+                "exposedResponseHeaders": ["*"],
+                "maxAge": 0,
+            },
         }
         default_function_url_config.update(self.stage_config.get("function_url_config", {}))
         self.function_url_config = default_function_url_config

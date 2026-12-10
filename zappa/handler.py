@@ -791,8 +791,10 @@ class LambdaHandler:
             and domain_name.endswith(".on.aws")
         ):
             headers = event.get("headers") or {}
-            sent_secret = headers.pop(FUNCTION_URL_SECRET_HEADER, "")
-            if not hmac.compare_digest(sent_secret.encode(), origin_secret.encode()):
+            sent_secret = headers.pop(FUNCTION_URL_SECRET_HEADER, "").encode()
+            # "new,old" during a rotation; compare with every one so the timing does not depend on which matched.
+            matches = [hmac.compare_digest(sent_secret, secret.encode()) for secret in origin_secret.split(",")]
+            if not any(matches):
                 return {"statusCode": 403, "body": "Forbidden"}
             # The Function URL only accepts its own Host; CloudFront sends the visitor's in X-Forwarded-Host.
             if headers.get("x-forwarded-host"):

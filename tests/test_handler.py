@@ -708,6 +708,15 @@ class TestZappa(unittest.TestCase):
             self.assertNotIn("s3cret", "\n".join(logs.output))
             self.assertNotIn("x-zappa-function-url-secret", event["headers"])
 
+            # During a rotation the env holds "new,old" and both pass.
+            with patch.dict(os.environ, {"ZAPPA_FUNCTION_URL_SECRET": "new,s3cret"}):
+                for sent in ("new", "s3cret"):
+                    response = lh.handler(self._function_url_event(**{"x-zappa-function-url-secret": sent}), None)
+                    self.assertEqual(response["statusCode"], 200, sent)
+                for sent in ("new,s3cret", "", "other"):
+                    response = lh.handler(self._function_url_event(**{"x-zappa-function-url-secret": sent}), None)
+                    self.assertEqual(response["statusCode"], 403, sent)
+
             # API Gateway events are not affected, and their X-Forwarded-Host is not used.
             api_event = self._function_url_event()
             api_event["headers"]["host"] = api_event["requestContext"]["domainName"] = (

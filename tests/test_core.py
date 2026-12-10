@@ -3045,6 +3045,13 @@ class TestZappa(unittest.TestCase):
         zappa_cli.api_stage = "function_url_enabled"
         zappa_cli.load_settings("test_settings.json")
         self.assertEqual(True, zappa_cli.stage_config["function_url_enabled"])
+        # Same default CORS as before, so existing Function URLs keep it.
+        self.assertEqual(["*"], zappa_cli.function_url_config["cors"]["allowedOrigins"])
+
+        zappa_cli = ZappaCLI()
+        zappa_cli.api_stage = "function_url_cors_off"
+        zappa_cli.load_settings("test_settings.json")
+        self.assertIsNone(zappa_cli.function_url_config["cors"])
 
     def test_load_settings__apigateway_version_v2(self):
         zappa_cli = ZappaCLI()
@@ -4954,6 +4961,26 @@ class TestZappa(unittest.TestCase):
         boto_mock.client().add_permission.assert_not_called()
         boto_mock.client().remove_permission.assert_not_called()
 
+    def test_update_lambda_function_url_cors_off(self):
+        """An explicit "cors": null removes CORS the Function URL already has."""
+        zappa_core = Zappa(boto_session=mock.MagicMock(), profile_name="test", aws_region="test", load_credentials=True)
+        zappa_core.lambda_client = mock.MagicMock()
+        function_arn = "arn:aws:lambda:sa-east-1:123:function:abc"
+        zappa_core.lambda_client.list_function_url_configs.return_value = {
+            "FunctionUrlConfigs": [{"FunctionUrl": "https://abc.lambda-url.sa-east-1.on.aws/", "FunctionArn": function_arn}]
+        }
+        zappa_core.lambda_client.get_policy.side_effect = botocore.exceptions.ClientError(
+            {"Error": {"Code": "ResourceNotFoundException"}}, "GetPolicy"
+        )
+        zappa_core.update_lambda_function_url("abc", {"authorizer": "NONE", "cors": None})
+        zappa_core.lambda_client.update_function_url_config.assert_called_once_with(
+            FunctionName=function_arn, AuthType="NONE", Cors={}
+        )
+
+        zappa_core.lambda_client.list_function_url_configs.return_value = {"FunctionUrlConfigs": []}
+        zappa_core.update_lambda_function_url("abc", {"authorizer": "NONE", "cors": None})
+        zappa_core.lambda_client.create_function_url_config.assert_called_once_with(FunctionName="abc", AuthType="NONE")
+
     @mock.patch("botocore.client")
     def test_update_lambda_function_url_iam_authorizer(self, client):
         boto_mock = mock.MagicMock()
@@ -5101,11 +5128,11 @@ class TestZappa(unittest.TestCase):
             Environment={"Variables": {"OTHER": "1", "ZAPPA_FUNCTION_URL_SECRET": header["HeaderValue"]}},
         )
 
-    def test_update_lambda_function_url_domains_updates_distribution(self):
+    def _existing_distribution_zappa(self, env, sent_headers):
         hostname = "abc123.lambda-url.sa-east-1.on.aws"
         zappa_core = self._function_url_domains_zappa(
             distributions={"Items": [{"Id": "D1", "Origins": {"Items": [{"DomainName": hostname}]}}]},
-            env={"ZAPPA_FUNCTION_URL_SECRET": "kept"},
+            env=env,
             cache_policies={
                 "Items": [{"CachePolicy": {"Id": "old-policy", "CachePolicyConfig": {"Name": "zappa-function-url"}}}]
             },
@@ -5114,9 +5141,34 @@ class TestZappa(unittest.TestCase):
         cf = zappa_core.cloudfront_client
         cf.describe_function.return_value = {"ETag": "F1"}
         cf.update_function.return_value = {"ETag": "F2"}
-        override = {"PriceClass": "PriceClass_200"}
-        zappa_core.update_lambda_function_url_domains("app", ["api.example.com"], None, override)
+        cf.get_distribution.side_effect = lambda Id: {
+            "Distribution": {
+                "DistributionConfig": {
+                    "Staging": False,
+                    "Origins": {"Items": [{"DomainName": hostname, "CustomHeaders": {"Items": sent_headers}}]},
+                }
+            },
+            "ETag": "E1",
+        }
+        # One timeline of the calls that matter for the 403 window.
+        calls = []
+        zappa_core.lambda_client.update_function_configuration.side_effect = lambda **kw: calls.append(
+            ("env", kw["Environment"]["Variables"]["ZAPPA_FUNCTION_URL_SECRET"])
+        )
+        cf.update_distribution.side_effect = lambda **kw: calls.append(
+            ("distribution", kw["DistributionConfig"]["Origins"]["Items"][0]["CustomHeaders"]["Items"][0]["HeaderValue"])
+        ) or {"Distribution": {"DomainName": "d111.cloudfront.net"}}
+        cf.get_waiter.return_value.wait.side_effect = lambda Id: calls.append(("wait", Id))
+        return zappa_core, calls
 
+    def test_update_lambda_function_url_domains_updates_distribution(self):
+        secret = {"HeaderName": "x-zappa-function-url-secret", "HeaderValue": "kept"}
+        zappa_core, calls = self._existing_distribution_zappa({"ZAPPA_FUNCTION_URL_SECRET": "kept"}, [secret])
+        cf = zappa_core.cloudfront_client
+        override = {"PriceClass": "PriceClass_200"}
+        dns_name = zappa_core.update_lambda_function_url_domains("app", ["api.example.com"], None, override)
+
+        self.assertEqual(dns_name, "d111.cloudfront.net")
         cf.create_distribution.assert_not_called()
         cf.create_cache_policy.assert_not_called()
         cf.create_function.assert_not_called()
@@ -5127,16 +5179,30 @@ class TestZappa(unittest.TestCase):
         self.assertFalse(config["Staging"])  # what CloudFront returned is kept
         self.assertEqual(config["PriceClass"], "PriceClass_200")
         self.assertEqual(config["DefaultCacheBehavior"]["CachePolicyId"], "old-policy")
-        self.assertEqual(config["Origins"]["Items"][0]["CustomHeaders"]["Items"][0]["HeaderValue"], "kept")
-        zappa_core.lambda_client.update_function_configuration.assert_not_called()
+        # Same secret: the distribution is updated, the env and the wait are not needed.
+        self.assertEqual(calls, [("distribution", "kept")])
 
-        # A secret from aws_environment_variables replaces the one the Lambda has.
-        zappa_core.update_lambda_function_url_domains("app", ["api.example.com"], None, {}, origin_secret="rotated")
-        config = cf.update_distribution.call_args.kwargs["DistributionConfig"]
-        self.assertEqual(config["Origins"]["Items"][0]["CustomHeaders"]["Items"][0]["HeaderValue"], "rotated")
-        zappa_core.lambda_client.update_function_configuration.assert_called_once_with(
-            FunctionName="app", Environment={"Variables": {"ZAPPA_FUNCTION_URL_SECRET": "rotated"}}
-        )
+    def test_update_lambda_function_url_domains_rotates_secret(self):
+        sent = {"HeaderName": "x-zappa-function-url-secret", "HeaderValue": "old"}
+        zappa_core, calls = self._existing_distribution_zappa({"ZAPPA_FUNCTION_URL_SECRET": "old"}, [sent])
+        zappa_core.update_lambda_function_url_domains("app", ["api.example.com"], None, {}, origin_secret="new")
+        # Both secrets are accepted before any edge sends the new one.
+        self.assertEqual(calls, [("env", "new,old"), ("distribution", "new")])
+
+        # The next certify, with the distribution already sending the new one, retires the old one.
+        sent["HeaderValue"] = "new"
+        zappa_core, calls = self._existing_distribution_zappa({"ZAPPA_FUNCTION_URL_SECRET": "new,old"}, [sent])
+        zappa_core.update_lambda_function_url_domains("app", ["api.example.com"], None, {})
+        self.assertEqual(calls, [("distribution", "new"), ("env", "new")])
+
+    def test_update_lambda_function_url_domains_from_distribution_without_secret(self):
+        # Made by an older Zappa: it sends no secret, so the env waits until every edge sends it.
+        legacy = [{"HeaderName": "CloudFront", "HeaderValue": "CloudFront"}]
+        zappa_core, calls = self._existing_distribution_zappa({}, legacy)
+        zappa_core.update_lambda_function_url_domains("app", ["api.example.com"], None, {})
+        secret = calls[0][1]
+        self.assertEqual(calls, [("distribution", secret), ("wait", "D1"), ("env", secret)])
+        zappa_core.cloudfront_client.get_waiter.assert_called_once_with("distribution_deployed")
 
     def test_update_lambda_function_url_domains_without_function_url(self):
         zappa_core = self._function_url_domains_zappa({"Quantity": 0}, {}, {"Quantity": 0}, False)

@@ -141,6 +141,11 @@
         "extends": "ttt888",
         "function_url_enabled": true
      },
+    "function_url_cors_off": {
+        "extends": "ttt888",
+        "function_url_enabled": true,
+        "function_url_config": {"cors": null}
+     },
     "apigateway_v2": {
         "s3_bucket": "lmbda",
         "app_function": "tests.test_app.hello_world",
