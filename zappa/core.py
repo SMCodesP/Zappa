@@ -539,10 +539,10 @@ class Zappa:
 
         def splitpath(path):
             parts = []
-            path, tail = os.path.split(path)
+            (path, tail) = os.path.split(path)
             while path and tail:
                 parts.append(tail)
-                path, tail = os.path.split(path)
+                (path, tail) = os.path.split(path)
             parts.append(os.path.join(path, tail))
             return list(map(os.path.normpath, parts))[::-1]
 
