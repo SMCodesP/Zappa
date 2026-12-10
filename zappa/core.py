@@ -9,6 +9,7 @@ import logging
 import os
 import random
 import re
+import secrets
 import shutil
 import string
 import subprocess
@@ -33,6 +34,8 @@ from tqdm import tqdm
 
 from .utilities import (
     DEFAULT_EFS_MOUNT_POINT,
+    FUNCTION_URL_SECRET_ENV,
+    FUNCTION_URL_SECRET_HEADER,
     MINOR_LAMBDA_ALIAS,
     add_event_source,
     conflicts_with_a_neighbouring_module,
@@ -67,10 +70,15 @@ ATTACH_POLICY = attach_policy_filepath.read_text()
 
 FUNCTION_URL_PUBLIC_PERMISSION_RULES = (
     ("FunctionURLAllowPublicAccess", "lambda:InvokeFunctionUrl", True),
-    ("FunctionURLAllowPublicAccessInvoke", "lambda:InvokeFunction", False),
+    # Only through the Function URL: a bare lambda:InvokeFunction for "*" lets any AWS account invoke the function directly.
+    ("FunctionURLAllowInvokeViaFunctionUrl", "lambda:InvokeFunction", False),
 )
+# Before InvokedViaFunctionUrl: replaced by FunctionURLAllowInvokeViaFunctionUrl on the next deploy/update.
+FUNCTION_URL_LEGACY_INVOKE_SID = "FunctionURLAllowPublicAccessInvoke"
 
-FUNCTION_URL_PUBLIC_PERMISSION_SIDS = {rule[0] for rule in FUNCTION_URL_PUBLIC_PERMISSION_RULES}
+FUNCTION_URL_PUBLIC_PERMISSION_SIDS = {rule[0] for rule in FUNCTION_URL_PUBLIC_PERMISSION_RULES} | {
+    FUNCTION_URL_LEGACY_INVOKE_SID
+}
 
 # Latest lists:
 #   https://docs.aws.amazon.com/general/latest/gr/rande.html#apigateway_region
@@ -288,6 +296,7 @@ class Zappa:
             # AWS ACM certificates need to be created from us-east-1 to be used by API gateway
             east_config = botocore.client.Config(region_name=ACM_CERTIFICATE_REGION)
             self.acm_client = self.boto_client("acm", config=east_config)
+            self.cloudfront_client = self.boto_client("cloudfront")
             self.logs_client = self.boto_client("logs")
             self.iam_client = self.boto_client("iam")
             self.iam = self.boto_resource("iam")
@@ -1894,7 +1903,12 @@ class Zappa:
                 }
                 if requires_auth_type:
                     permission_kwargs["FunctionUrlAuthType"] = function_url_config["authorizer"]
+                else:
+                    permission_kwargs["InvokedViaFunctionUrl"] = True
                 self.lambda_client.add_permission(**permission_kwargs)
+            # Only after the new statement exists, so the URL never loses its permission.
+            if FUNCTION_URL_LEGACY_INVOKE_SID in existing_statement_ids:
+                self.lambda_client.remove_permission(FunctionName=function_name, StatementId=FUNCTION_URL_LEGACY_INVOKE_SID)
         elif function_url_config["authorizer"] == "AWS_IAM":
             if statements:
                 self.delete_function_url_policy(function_name)
@@ -1939,8 +1953,9 @@ class Zappa:
                         },
                     )
                 else:
+                    # Without Cors the old CORS settings stay; an empty Cors removes them.
                     response = self.lambda_client.update_function_url_config(
-                        FunctionName=function_name, AuthType=function_url_config["authorizer"]
+                        FunctionName=config["FunctionArn"], AuthType=function_url_config["authorizer"], Cors={}
                     )
                 print("function URL address: {}".format(response["FunctionUrl"]))
                 self.update_function_url_policy(config["FunctionArn"], function_url_config)
@@ -1965,14 +1980,92 @@ class Zappa:
     ##
     # Cloudfront distribution
     ##
-    def update_lambda_function_url_domains(self, function_name, function_url_domains, certificate_arn, cloudfront_config):
+    FUNCTION_URL_CACHE_POLICY_NAME = "zappa-function-url"
+    FUNCTION_URL_HOST_FUNCTION_NAME = "zappa-function-url-host"
+    # The Function URL refuses the viewer's Host, so CloudFront sends the domain in X-Forwarded-Host.
+    FUNCTION_URL_HOST_FUNCTION_CODE = b"""function handler(event) {
+    var request = event.request;
+    request.headers["x-forwarded-host"] = { value: request.headers.host.value };
+    return request;
+}
+"""
+
+    def get_function_url_cache_policy_id(self):
+        """
+        One cache policy per account for every Function URL distribution: gzip and brotli on, nothing cached
+        unless the response sends Cache-Control, and whatever tells users apart in the cache key.
+        """
+        policies = self.cloudfront_client.list_cache_policies(Type="custom")["CachePolicyList"].get("Items", [])
+        for policy in policies:
+            if policy["CachePolicy"]["CachePolicyConfig"]["Name"] == self.FUNCTION_URL_CACHE_POLICY_NAME:
+                return policy["CachePolicy"]["Id"]
+        response = self.cloudfront_client.create_cache_policy(
+            CachePolicyConfig={
+                "Name": self.FUNCTION_URL_CACHE_POLICY_NAME,
+                "Comment": "Zappa Function URL: compressed, cached only when the origin sends Cache-Control",
+                "MinTTL": 0,
+                "DefaultTTL": 0,
+                "MaxTTL": 31536000,  # compression needs a MaxTTL above 0
+                "ParametersInCacheKeyAndForwardedToOrigin": {
+                    "EnableAcceptEncodingGzip": True,
+                    "EnableAcceptEncodingBrotli": True,
+                    # Authorization reaches the origin only through the cache policy.
+                    "HeadersConfig": {
+                        "HeaderBehavior": "whitelist",
+                        "Headers": {"Quantity": 3, "Items": ["Authorization", "Origin", "X-Forwarded-Host"]},
+                    },
+                    "CookiesConfig": {"CookieBehavior": "all"},
+                    "QueryStringsConfig": {"QueryStringBehavior": "all"},
+                },
+            }
+        )
+        return response["CachePolicy"]["Id"]
+
+    def get_function_url_host_function_arn(self):
+        """
+        Create or update, then publish, the CloudFront Function that copies Host to X-Forwarded-Host.
+        """
+        name = self.FUNCTION_URL_HOST_FUNCTION_NAME
+        function_config = {"Comment": "Zappa: copy Host to X-Forwarded-Host", "Runtime": "cloudfront-js-2.0"}
+        try:
+            etag = self.cloudfront_client.describe_function(Name=name)["ETag"]
+        except botocore.exceptions.ClientError as e:
+            if e.response["Error"]["Code"] != "NoSuchFunctionExists":
+                raise
+            etag = self.cloudfront_client.create_function(
+                Name=name, FunctionConfig=function_config, FunctionCode=self.FUNCTION_URL_HOST_FUNCTION_CODE
+            )["ETag"]
+        else:
+            etag = self.cloudfront_client.update_function(
+                Name=name, IfMatch=etag, FunctionConfig=function_config, FunctionCode=self.FUNCTION_URL_HOST_FUNCTION_CODE
+            )["ETag"]
+        response = self.cloudfront_client.publish_function(Name=name, IfMatch=etag)
+        return response["FunctionSummary"]["FunctionMetadata"]["FunctionARN"]
+
+    def update_lambda_function_url_domains(
+        self, function_name, function_url_domains, certificate_arn, cloudfront_config, origin_secret=None
+    ):
+        """
+        Create or update the CloudFront distribution in front of the Function URL and return its domain name,
+        or None when the function has no Function URL. The Lambda gets the secret CloudFront sends as an env var;
+        `origin_secret` (from aws_environment_variables) wins over the one already there, otherwise one is generated.
+        """
         response = self.lambda_client.list_function_url_configs(FunctionName=function_name, MaxItems=50)
         if not response.get("FunctionUrlConfigs", []):
             print("no function url configured on lambda, skip setting custom domains")
+            return None
         url = response["FunctionUrlConfigs"][0]["FunctionUrl"]
         import urllib
 
         url = urllib.parse.urlparse(url)
+
+        self.wait_until_lambda_function_is_updated(function_name)
+        variables = (
+            self.lambda_client.get_function_configuration(FunctionName=function_name)
+            .get("Environment", {})
+            .get("Variables", {})
+        )
+        origin_secret = origin_secret or variables.get(FUNCTION_URL_SECRET_ENV) or secrets.token_urlsafe(32)
 
         NULL_CONFIG = {"Quantity": 0, "Items": []}
 
@@ -1981,8 +2074,8 @@ class Zappa:
             "Aliases": {"Quantity": len(function_url_domains), "Items": function_url_domains},
             "DefaultRootObject": "",
             "Enabled": True,
-            "PriceClass": "PriceClass_100",
-            "HttpVersion": "http2",
+            "PriceClass": "PriceClass_All",  # the only class with South America edges
+            "HttpVersion": "http2and3",
             "Comment": "Lambda FunctionURL {}".format(function_name.split(":")[-1]),
             "Origins": {
                 "Quantity": 1,
@@ -1994,14 +2087,14 @@ class Zappa:
                         "CustomHeaders": {
                             "Quantity": 1,
                             "Items": [
-                                {"HeaderName": "CloudFront", "HeaderValue": "CloudFront"},
+                                {"HeaderName": FUNCTION_URL_SECRET_HEADER, "HeaderValue": origin_secret},
                             ],
                         },
                         "CustomOriginConfig": {
                             "HTTPPort": 80,
                             "HTTPSPort": 443,
                             "OriginProtocolPolicy": "https-only",
-                            "OriginSslProtocols": {"Quantity": 1, "Items": ["TLSv1"]},
+                            "OriginSslProtocols": {"Quantity": 1, "Items": ["TLSv1.2"]},
                             "OriginReadTimeout": 60,
                             "OriginKeepaliveTimeout": 60,
                         },
@@ -2014,15 +2107,19 @@ class Zappa:
                 "TargetOriginId": "LambdaFunctionURL",
                 "ViewerProtocolPolicy": "redirect-to-https",
                 "Compress": True,
-                "SmoothStreaming": True,
+                "SmoothStreaming": False,
                 "LambdaFunctionAssociations": NULL_CONFIG,
+                "FunctionAssociations": {
+                    "Quantity": 1,
+                    "Items": [{"FunctionARN": self.get_function_url_host_function_arn(), "EventType": "viewer-request"}],
+                },
                 "FieldLevelEncryptionId": "",
                 "AllowedMethods": {
                     "Quantity": 7,
                     "Items": ["HEAD", "DELETE", "POST", "GET", "OPTIONS", "PUT", "PATCH"],
                     "CachedMethods": {"Quantity": 3, "Items": ["HEAD", "GET", "OPTIONS"]},
                 },
-                "CachePolicyId": "4135ea2d-6df8-44a3-9df3-4b5a84be39ad",  # noqa: E501 https://docs.aws.amazon.com/AmazonCloudFront/latest/DeveloperGuide/using-managed-cache-policies.html
+                "CachePolicyId": self.get_function_url_cache_policy_id(),
                 "OriginRequestPolicyId": "b689b0a8-53d0-40ab-baf2-68738e2966ac",  # noqa: E501 https://docs.aws.amazon.com/AmazonCloudFront/latest/DeveloperGuide/using-managed-origin-request-policies.html#managed-origin-request-policy-all-viewer-except-host-header
             },
             "Logging": {"Enabled": False, "IncludeCookies": False, "Bucket": "", "Prefix": ""},
@@ -2036,23 +2133,22 @@ class Zappa:
                 "MinimumProtocolVersion": "TLSv1.2_2021",
             }
 
+        # Shallow: overriding DefaultCacheBehavior means sending the whole block.
         config.update(cloudfront_config)
-        distributions = self.cloudfront_client.list_distributions()
         distributions = [
             item
-            for item in distributions["DistributionList"]["Items"]
+            for page in self.cloudfront_client.get_paginator("list_distributions").paginate()
+            for item in page["DistributionList"].get("Items", [])
             if url.hostname in [origin["DomainName"] for origin in item["Origins"]["Items"]]
         ]
 
         if not distributions:
             response = self.cloudfront_client.create_distribution(DistributionConfig=config)
-            if response["ResponseMetadata"]["HTTPStatusCode"] == 201:
-                print(
-                    "created cloudfront distribution for {}. It will take a while for the change to be deployed.".format(
-                        function_url_domains
-                    )
+            print(
+                "created cloudfront distribution for {}. It will take a while for the change to be deployed.".format(
+                    function_url_domains
                 )
-                return response["Distribution"]["DomainName"]
+            )
         else:
             id = distributions[0]["Id"]
             distribution = self.cloudfront_client.get_distribution(Id=id)
@@ -2062,13 +2158,18 @@ class Zappa:
             response = self.cloudfront_client.update_distribution(
                 DistributionConfig=new_config, Id=id, IfMatch=distribution["ETag"]
             )
-            if response["ResponseMetadata"]["HTTPStatusCode"] == 200:
-                print(
-                    "update cloudfront distribution for {}. It will take a while for the change to be deployed.".format(
-                        function_url_domains
-                    )
+            print(
+                "update cloudfront distribution for {}. It will take a while for the change to be deployed.".format(
+                    function_url_domains
                 )
-                return response["Distribution"]["DomainName"]
+            )
+
+        # After the distribution, so CloudFront already sends the secret the function starts to require.
+        if variables.get(FUNCTION_URL_SECRET_ENV) != origin_secret:
+            self.lambda_client.update_function_configuration(
+                FunctionName=function_name, Environment={"Variables": {**variables, FUNCTION_URL_SECRET_ENV: origin_secret}}
+            )
+        return response["Distribution"]["DomainName"]
 
     ##
     # Application load balancer
@@ -3061,6 +3162,7 @@ class Zappa:
         lambda_qualifier=None,
         websocket=False,
         websocket_stage_name=None,
+        http_api=True,
     ):
         """
         Build the entire CF stack.
@@ -3086,19 +3188,20 @@ class Zappa:
         self.cf_api_resources = []
         self.cf_parameters = {}
 
-        self.create_api_gateway_routes(
-            lambda_arn,
-            lambda_qualifier=lambda_qualifier,
-            api_name=lambda_name,
-            api_key_required=api_key_required,
-            authorization_type=auth_type,
-            authorizer=authorizer,
-            cors_options=cors_options,
-            description=description,
-            endpoint_configuration=endpoint_configuration,
-            apigateway_version=apigateway_version,
-            stage_name=stage_name,
-        )
+        if http_api:
+            self.create_api_gateway_routes(
+                lambda_arn,
+                lambda_qualifier=lambda_qualifier,
+                api_name=lambda_name,
+                api_key_required=api_key_required,
+                authorization_type=auth_type,
+                authorizer=authorizer,
+                cors_options=cors_options,
+                description=description,
+                endpoint_configuration=endpoint_configuration,
+                apigateway_version=apigateway_version,
+                stage_name=stage_name,
+            )
 
         if websocket:
             self.create_websocket_api(

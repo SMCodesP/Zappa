@@ -38,6 +38,7 @@ from dateutil import parser
 
 from . import __version__
 from .core import (
+    ACM_CERTIFICATE_REGION,
     API_GATEWAY_REGIONS,
     DEFAULT_AWS_REGION,
     PROVISIONED_CONCURRENCY_LAMBDA_ALIAS,
@@ -46,6 +47,7 @@ from .core import (
 )
 from .utilities import (
     DEFAULT_EFS_MOUNT_POINT,
+    FUNCTION_URL_SECRET_ENV,
     check_new_version_available,
     detect_django_settings,
     detect_flask_apps,
@@ -997,7 +999,8 @@ class ZappaCLI:
             )
             self.zappa.deploy_lambda_function_url(**kwargs)
 
-        if self.use_apigateway:
+        # apigateway_enabled: false with a WebSocket keeps only the WebSocket API.
+        if self.use_apigateway or self.use_websocket:
             # Create and configure the API Gateway
             self.zappa.create_stack_template(
                 lambda_arn=self.lambda_arn,
@@ -1012,6 +1015,7 @@ class ZappaCLI:
                 stage_name=self.api_stage,
                 lambda_qualifier=self.apigateway_lambda_qualifier,
                 websocket=self.use_websocket,
+                http_api=self.use_apigateway,
             )
 
             self.zappa.update_stack(
@@ -1021,6 +1025,7 @@ class ZappaCLI:
                 disable_progress=self.disable_progress,
             )
 
+        if self.use_apigateway:
             api_id = self.zappa.get_api_id(self.lambda_name, apigateway_version=self.apigateway_version)
 
             # Add binary support (v1 only - v2 handles binary automatically)
@@ -1259,7 +1264,7 @@ class ZappaCLI:
             if self.stage_config.get("delete_local_zip", True):
                 self.remove_local_zip()
 
-        if self.use_apigateway:
+        if self.use_apigateway or self.use_websocket:
             self.zappa.create_stack_template(
                 lambda_arn=self.lambda_arn,
                 lambda_name=self.lambda_name,
@@ -1273,6 +1278,7 @@ class ZappaCLI:
                 stage_name=self.api_stage,
                 lambda_qualifier=self.apigateway_lambda_qualifier,
                 websocket=self.use_websocket,
+                http_api=self.use_apigateway,
             )
             self.zappa.update_stack(
                 self.lambda_name,
@@ -1282,6 +1288,7 @@ class ZappaCLI:
                 disable_progress=self.disable_progress,
             )
 
+        if self.use_apigateway:
             api_id = self.zappa.get_api_id(self.lambda_name, apigateway_version=self.apigateway_version)
 
             # Update binary support (v1 only - v2 handles binary automatically)
@@ -1448,7 +1455,7 @@ class ZappaCLI:
         if self.use_alb:
             self.zappa.undeploy_lambda_alb(self.lambda_name)
 
-        if self.use_apigateway:
+        if self.use_apigateway or self.use_websocket:
             if remove_logs:
                 self.zappa.remove_api_gateway_logs(self.lambda_name)
 
@@ -1463,6 +1470,14 @@ class ZappaCLI:
             self.zappa.undeploy_api_gateway(self.lambda_name, domain_name=domain_name, base_path=base_path)
 
         self.unschedule()  # removes event triggers, including warm up event.
+
+        if self.use_function_url and self.function_url_domains:
+            # Deleting a distribution means disabling it and waiting minutes for CloudFront; left to the user.
+            click.echo(
+                "The CloudFront distribution "
+                + click.style("Lambda FunctionURL {}".format(self.lambda_name), bold=True)
+                + " is not deleted: disable it, then delete it in the CloudFront console."
+            )
 
         self.zappa.delete_lambda_function(self.lambda_name)
         if remove_logs:
@@ -2405,9 +2420,14 @@ class ZappaCLI:
         Register or update a domain certificate for this env.
         """
 
-        if not self.domain:
+        use_function_url_domains = self.use_function_url and self.function_url_domains
+        if not self.domain and not use_function_url_domains:
             raise ClickException(
-                "Can't certify a domain without " + click.style("domain", fg="red", bold=True) + " configured!"
+                "Can't certify a domain without "
+                + click.style("domain", fg="red", bold=True)
+                + " or "
+                + click.style("function_url_domains", fg="red", bold=True)
+                + " configured!"
             )
 
         if not no_confirm:  # pragma: no cover
@@ -2432,6 +2452,41 @@ class ZappaCLI:
         cert_chain_location = self.stage_config.get("certificate_chain", None)
         cert_arn = self.stage_config.get("certificate_arn", None)
         base_path = self.stage_config.get("base_path", None)
+
+        if use_function_url_domains:
+            # Its own key: during a migration the API Gateway keeps its regional certificate.
+            function_url_cert_arn = self.stage_config.get("function_url_certificate_arn", cert_arn)
+            if not function_url_cert_arn or function_url_cert_arn.split(":")[3:4] != [ACM_CERTIFICATE_REGION]:
+                raise ClickException(
+                    "CloudFront needs an ACM certificate in "
+                    + ACM_CERTIFICATE_REGION
+                    + ": set "
+                    + click.style("function_url_certificate_arn", fg="red", bold=True)
+                    + "."
+                )
+            self.lambda_arn = self.zappa.get_lambda_function(function_name=self.lambda_name)
+            dns_name = self.zappa.update_lambda_function_url_domains(
+                self.lambda_arn,
+                self.function_url_domains,
+                function_url_cert_arn,
+                self.function_url_cloudfront_config,
+                origin_secret=self.aws_environment_variables.get(FUNCTION_URL_SECRET_ENV),
+            )
+            if not dns_name:
+                raise ClickException("This function has no Function URL: run " + click.style("update", bold=True) + " first.")
+            if self.stage_config.get("route53_enabled", True):
+                for domain in self.function_url_domains:
+                    self.zappa.update_route53_records(domain, dns_name)
+            click.echo(
+                "Point "
+                + ", ".join(self.function_url_domains)
+                + " (CNAME) to "
+                + click.style(dns_name, bold=True)
+                + ". CloudFront can take some minutes to deploy the change."
+            )
+            if not self.domain:
+                click.echo("Certificate " + click.style("updated", fg="green", bold=True) + "!")
+                return
 
         # These are sensitive
         certificate_body = None
@@ -2534,19 +2589,6 @@ class ZappaCLI:
 
                 cert_success = True
 
-            if self.use_function_url:
-                self.lambda_arn = self.zappa.get_lambda_function(function_name=self.lambda_name)
-                dns_name = self.zappa.update_lambda_function_url_domains(
-                    self.lambda_arn, self.function_url_domains, cert_arn, self.function_url_cloudfront_config
-                )
-                if route53:
-                    for domain in self.function_url_domains:
-                        self.zappa.update_route53_records(domain, dns_name)
-                print(
-                    "Created a new domain name with supplied certificate. "
-                    "Please note that it can take up to 40 minutes for this domain to be "
-                    "created and propagated through AWS, but it requires no further work on your part."
-                )
             cert_success = True
 
         if cert_success:
@@ -2857,14 +2899,7 @@ class ZappaCLI:
 
         default_function_url_config = {
             "authorizer": "NONE",
-            "cors": {
-                "allowedOrigins": ["*"],
-                "allowedHeaders": ["*"],
-                "allowedMethods": ["*"],
-                "allowCredentials": False,
-                "exposedResponseHeaders": ["*"],
-                "maxAge": 0,
-            },
+            "cors": None,  # the app (e.g. django-cors-headers) answers CORS; the Function URL would add its own on top
         }
         default_function_url_config.update(self.stage_config.get("function_url_config", {}))
         self.function_url_config = default_function_url_config

@@ -666,6 +666,58 @@ class TestZappa(unittest.TestCase):
             "https://1234567890.execute-api.us-east-1.amazonaws.com/return/request/url",
         )
 
+    def _function_url_event(self, **headers):
+        return {
+            "version": "2.0",
+            "routeKey": "$default",
+            "rawPath": "/return/request/url",
+            "rawQueryString": "",
+            "headers": {"host": "abc123.lambda-url.sa-east-1.on.aws", "x-forwarded-host": "api.example.com", **headers},
+            "requestContext": {
+                "domainName": "abc123.lambda-url.sa-east-1.on.aws",
+                "http": {"method": "GET", "path": "/return/request/url"},
+                "stage": "$default",
+            },
+            "isBase64Encoded": False,
+            "body": "",
+        }
+
+    def test_function_url_origin_secret(self):
+        """
+        With ZAPPA_FUNCTION_URL_SECRET set, Function URL requests need CloudFront's secret header;
+        then the app sees the visitor's host from X-Forwarded-Host.
+        """
+        lh = LambdaHandler("tests.test_wsgi_script_name_settings")
+
+        # Without the env var: as before, and X-Forwarded-Host is not trusted.
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("ZAPPA_FUNCTION_URL_SECRET", None)
+            response = lh.handler(self._function_url_event(), None)
+        self.assertEqual(response["body"], "https://abc123.lambda-url.sa-east-1.on.aws/return/request/url")
+
+        with patch.dict(os.environ, {"ZAPPA_FUNCTION_URL_SECRET": "s3cret"}):
+            for headers in ({}, {"x-zappa-function-url-secret": "wrong"}, {"x-zappa-function-url-secret": "çã"}):
+                response = lh.handler(self._function_url_event(**headers), None)
+                self.assertEqual(response["statusCode"], 403, headers)
+
+            event = self._function_url_event(**{"x-zappa-function-url-secret": "s3cret"})
+            with self.assertLogs("zappa.handler", level="DEBUG") as logs:  # these settings have DEBUG on
+                response = lh.handler(event, None)
+            self.assertEqual(response["statusCode"], 200)
+            self.assertEqual(response["body"], "https://api.example.com/return/request/url")
+            self.assertNotIn("s3cret", "\n".join(logs.output))
+            self.assertNotIn("x-zappa-function-url-secret", event["headers"])
+
+            # API Gateway events are not affected, and their X-Forwarded-Host is not used.
+            api_event = self._function_url_event()
+            api_event["headers"]["host"] = api_event["requestContext"]["domainName"] = (
+                "1234567890.execute-api.us-east-1.amazonaws.com"
+            )
+            del api_event["requestContext"]["stage"]
+            response = lh.handler(api_event, None)
+            self.assertEqual(response["statusCode"], 200)
+            self.assertEqual(response["body"], "https://1234567890.execute-api.us-east-1.amazonaws.com/return/request/url")
+
     def test_wsgi_script_name_on_v2_formatted_event_with_stage_in_path(self):
         """
         Reproduces issue #1389: API Gateway v2 includes stage name in rawPath

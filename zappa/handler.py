@@ -2,6 +2,7 @@ import asyncio
 import base64
 import collections
 import functools
+import hmac
 import importlib
 import inspect
 import json
@@ -25,6 +26,8 @@ try:
     from zappa.middleware import ZappaWSGIMiddleware
     from zappa.utilities import (
         DEFAULT_TEXT_MIMETYPES,
+        FUNCTION_URL_SECRET_ENV,
+        FUNCTION_URL_SECRET_HEADER,
         import_and_get_function,
         parse_s3_url,
     )
@@ -32,7 +35,13 @@ try:
 except ImportError:  # pragma: no cover
     from .asgi import ASGIHandler, create_asgi_request_body, create_asgi_scope
     from .middleware import ZappaWSGIMiddleware
-    from .utilities import DEFAULT_TEXT_MIMETYPES, import_and_get_function, parse_s3_url
+    from .utilities import (
+        DEFAULT_TEXT_MIMETYPES,
+        FUNCTION_URL_SECRET_ENV,
+        FUNCTION_URL_SECRET_HEADER,
+        import_and_get_function,
+        parse_s3_url,
+    )
     from .wsgi import common_log, create_wsgi_request
 
 
@@ -770,6 +779,25 @@ class LambdaHandler:
 
         """
         settings = self.settings
+
+        # Function URL behind CloudFront: refuse requests that skip CloudFront. Before the DEBUG log,
+        # which must never print the secret; popped so it never reaches the app either.
+        origin_secret = os.environ.get(FUNCTION_URL_SECRET_ENV)
+        domain_name = (event.get("requestContext") or {}).get("domainName") or ""
+        if (
+            origin_secret
+            and event.get("version") == "2.0"
+            and ".lambda-url." in domain_name
+            and domain_name.endswith(".on.aws")
+        ):
+            headers = event.get("headers") or {}
+            sent_secret = headers.pop(FUNCTION_URL_SECRET_HEADER, "")
+            if not hmac.compare_digest(sent_secret.encode(), origin_secret.encode()):
+                return {"statusCode": 403, "body": "Forbidden"}
+            # The Function URL only accepts its own Host; CloudFront sends the visitor's in X-Forwarded-Host.
+            if headers.get("x-forwarded-host"):
+                headers["host"] = headers["x-forwarded-host"]
+
         # If in DEBUG mode, log all raw incoming events.
         if settings.DEBUG:
             logger.debug("Zappa Event: {}".format(event))
@@ -897,10 +925,6 @@ class LambdaHandler:
                             # stage, so we must tell Flask to include the API
                             # stage in the url it calculates. See https://github.com/Miserlou/Zappa/issues/1014
                             script_name = f"/{settings.API_STAGE}"
-                        # fix function url domain
-                        if host.find("lambda-url") > -1 and event.get("headers", {}).get("cloudfront-host"):
-                            # https://stackoverflow.com/questions/73024633/cloudfront-forward-host-header-to-lambda-function-url-origin
-                            event["headers"]["host"] = event["headers"]["cloudfront-host"]
                     else:
                         # This is a test request sent from the AWS console
                         if settings.DOMAIN:

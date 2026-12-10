@@ -76,6 +76,11 @@ DEFAULT_EFS_MOUNT_POINT = "/mnt/efs"
 # Alias of the low-memory version that runs @task_minor (see `minor_memory_size`).
 MINOR_LAMBDA_ALIAS = "minor"
 
+# CloudFront sends this header to the Function URL; the handler refuses requests without it
+# once the Lambda has the env var (set by `zappa certify`).
+FUNCTION_URL_SECRET_ENV = "ZAPPA_FUNCTION_URL_SECRET"
+FUNCTION_URL_SECRET_HEADER = "x-zappa-function-url-secret"
+
 
 def copytree(
     src: Path,

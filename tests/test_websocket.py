@@ -282,6 +282,29 @@ class TestWebSocketCFTemplate(unittest.TestCase):
         ws_stage = resources["WsStage"]
         self.assertEqual(ws_stage["Properties"]["StageName"], "production")
 
+    def test_websocket_only_without_http_api(self):
+        """apigateway_enabled: false keeps the WebSocket API and drops the HTTP routes."""
+        from zappa.core import Zappa
+
+        z = Zappa.__new__(Zappa)
+        z.boto_session = MagicMock()
+        z.boto_session.region_name = "us-east-1"
+
+        template = z.create_stack_template(
+            lambda_arn="arn:aws:lambda:us-east-1:123456789:function:my-func",
+            lambda_name="my-func",
+            api_key_required=False,
+            iam_authorization=False,
+            authorizer=None,
+            apigateway_version="v2",
+            websocket=True,
+            http_api=False,
+        )
+
+        resources = template.to_dict()["Resources"]
+        self.assertIn("WsApi", resources)
+        self.assertEqual([name for name in resources if not name.startswith("Ws")], [])
+
     def test_no_websocket_resources_when_disabled(self):
         from zappa.core import Zappa
 
