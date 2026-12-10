@@ -66,8 +66,13 @@ assert attach_policy_filepath.exists(), f"Missing policy file: {attach_policy_fi
 ATTACH_POLICY = attach_policy_filepath.read_text()
 
 FUNCTION_URL_PUBLIC_PERMISSION_RULES = (
-    ("FunctionURLAllowPublicAccess", "lambda:InvokeFunctionUrl", True),
-    ("FunctionURLAllowPublicAccessInvoke", "lambda:InvokeFunction", False),
+    ("FunctionURLAllowPublicAccess", "lambda:InvokeFunctionUrl", {"FunctionUrlAuthType": "NONE"}, None),
+    (
+        "FunctionURLAllowPublicAccessInvoke",
+        "lambda:InvokeFunction",
+        {"InvokedViaFunctionUrl": True},
+        ("Bool", "lambda:InvokedViaFunctionUrl", ("true", True)),
+    ),
 )
 
 FUNCTION_URL_PUBLIC_PERMISSION_SIDS = {rule[0] for rule in FUNCTION_URL_PUBLIC_PERMISSION_RULES}
@@ -1878,22 +1883,32 @@ class Zappa:
             if delete_response["ResponseMetadata"]["HTTPStatusCode"] != 204:
                 logger.error("Failed to delete an obsolete policy statement: {}".format(delete_response))
 
+    @staticmethod
+    def _has_required_condition(statement, required_condition):
+        if required_condition is None:
+            return True
+        operator, key, expected_values = required_condition
+        condition_block = statement.get("Condition") or {}
+        return condition_block.get(operator, {}).get(key) in expected_values
+
     def update_function_url_policy(self, function_name, function_url_config):
         statements = self.list_function_url_policy(function_name)
-        existing_statement_ids = {statement["Sid"] for statement in statements}
+        existing_by_sid = {statement["Sid"]: statement for statement in statements}
 
         if function_url_config["authorizer"] == "NONE":
-            for sid, action, requires_auth_type in FUNCTION_URL_PUBLIC_PERMISSION_RULES:
-                if sid in existing_statement_ids:
-                    continue
+            for sid, action, extra_kwargs, required_condition in FUNCTION_URL_PUBLIC_PERMISSION_RULES:
+                existing = existing_by_sid.get(sid)
+                if existing is not None:
+                    if self._has_required_condition(existing, required_condition):
+                        continue
+                    self.lambda_client.remove_permission(FunctionName=function_name, StatementId=sid)
                 permission_kwargs = {
                     "FunctionName": function_name,
                     "StatementId": sid,
                     "Action": action,
                     "Principal": "*",
+                    **extra_kwargs,
                 }
-                if requires_auth_type:
-                    permission_kwargs["FunctionUrlAuthType"] = function_url_config["authorizer"]
                 self.lambda_client.add_permission(**permission_kwargs)
         elif function_url_config["authorizer"] == "AWS_IAM":
             if statements:
