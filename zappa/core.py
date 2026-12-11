@@ -3689,32 +3689,45 @@ class Zappa:
 
         return self.credentials_arn, updated
 
-    def _clear_policy(self, lambda_name):
+    def _event_policy_statements(self, lambda_name):
         """
-        Remove obsolete CloudWatch Events policy statements to prevent policy from bloating
-        over the limit after repeated updates.
-
-        Only removes permissions for events.amazonaws.com (created by schedule_events).
-        Preserves permissions for API Gateway, Function URLs, and other services.
+        The function's policy statements that let CloudWatch Events (events.amazonaws.com) invoke it.
         """
         try:
             policy_response = self.lambda_client.get_policy(FunctionName=lambda_name)
-            if policy_response["ResponseMetadata"]["HTTPStatusCode"] == 200:
-                statement = json.loads(policy_response["Policy"])["Statement"]
-                for s in statement:
-                    # Only remove CloudWatch Events permissions (created by schedule_events)
-                    principal = s.get("Principal", {})
-                    if isinstance(principal, dict) and principal.get("Service") == "events.amazonaws.com":
-                        delete_response = self.lambda_client.remove_permission(FunctionName=lambda_name, StatementId=s["Sid"])
-                        if delete_response["ResponseMetadata"]["HTTPStatusCode"] != 204:
-                            logger.error("Failed to delete an obsolete policy statement: {}".format(policy_response))
-            else:
-                logger.debug("Failed to load Lambda function policy: {}".format(policy_response))
         except ClientError as e:
             if e.args[0].find("ResourceNotFoundException") > -1:
                 logger.debug("No policy found, must be first run.")
             else:
                 logger.error("Unexpected client error {}".format(e.args[0]))
+            return []
+        if policy_response["ResponseMetadata"]["HTTPStatusCode"] != 200:
+            logger.debug("Failed to load Lambda function policy: {}".format(policy_response))
+            return []
+        return [
+            s
+            for s in json.loads(policy_response["Policy"])["Statement"]
+            if isinstance(s.get("Principal", {}), dict) and s.get("Principal", {}).get("Service") == "events.amazonaws.com"
+        ]
+
+    @staticmethod
+    def _statement_source_arn(statement):
+        return statement.get("Condition", {}).get("ArnLike", {}).get("AWS:SourceArn")
+
+    def _clear_policy(self, lambda_name, keep_source_arns=()):
+        """
+        Remove obsolete CloudWatch Events policy statements to prevent policy from bloating
+        over the limit after repeated updates.
+
+        Only removes permissions for events.amazonaws.com (created by schedule_events), except those
+        for the rules in keep_source_arns. Preserves permissions for API Gateway, Function URLs, and other services.
+        """
+        for s in self._event_policy_statements(lambda_name):
+            if self._statement_source_arn(s) in keep_source_arns:
+                continue
+            delete_response = self.lambda_client.remove_permission(FunctionName=lambda_name, StatementId=s["Sid"])
+            if delete_response["ResponseMetadata"]["HTTPStatusCode"] != 204:
+                logger.error("Failed to delete an obsolete policy statement: {}".format(s["Sid"]))
 
     ##
     # CloudWatch Events
@@ -3768,11 +3781,17 @@ class Zappa:
         # if default:
         #     lambda_arn = lambda_arn + ":$LATEST"
 
+        if not self.credentials_arn:
+            self.get_credentials_arn()
+
+        # A rate() rule fires right after it is created, so rules that are already as asked are left alone.
+        unchanged_rules = self.get_unchanged_schedule_rules(lambda_arn, lambda_name, events)
         self.unschedule_events(
             lambda_name=lambda_name,
             lambda_arn=lambda_arn,
             events=events,
             excluded_source_services=pull_services,
+            keep_rules=unchanged_rules,
         )
         for event in events:
             function = event["function"]
@@ -3787,9 +3806,6 @@ class Zappa:
             #   - Else, use EventPattern
             #       - ex https://github.com/awslabs/aws-lambda-ddns-function
 
-            if not self.credentials_arn:
-                self.get_credentials_arn()
-
             if expression:
                 expressions = [expression]  # same code for single and multiple expression
 
@@ -3801,6 +3817,9 @@ class Zappa:
                         lambda_name,
                         index,
                     )
+                    if rule_name in unchanged_rules:
+                        logger.info(f"Kept {rule_name} with expression {expression}, unchanged.")
+                        continue
 
                     rule_response = self.events_client.put_rule(
                         Name=rule_name,
@@ -3816,21 +3835,6 @@ class Zappa:
                     # Specific permissions are necessary for any trigger to work.
                     self.create_event_permission(lambda_name, "events.amazonaws.com", rule_response["RuleArn"])
 
-                    # Overwriting the input, supply the original values and add kwargs
-                    input_template = (
-                        '{"time": <time>, '
-                        '"detail-type": <detail-type>, '
-                        '"source": <source>,'
-                        '"account": <account>, '
-                        '"region": <region>,'
-                        '"detail": <detail>, '
-                        '"version": <version>,'
-                        '"resources": <resources>,'
-                        '"id": <id>,'
-                        '"kwargs": %s'
-                        "}" % json.dumps(kwargs)
-                    )
-
                     # Create the CloudWatch event ARN for this function.
                     # https://github.com/Miserlou/Zappa/issues/359
                     target_response = self.events_client.put_targets(
@@ -3839,20 +3843,7 @@ class Zappa:
                             {
                                 "Id": "Id" + "".join(random.choice(string.digits) for _ in range(12)),
                                 "Arn": lambda_arn,
-                                "InputTransformer": {
-                                    "InputPathsMap": {
-                                        "time": "$.time",
-                                        "detail-type": "$.detail-type",
-                                        "source": "$.source",
-                                        "account": "$.account",
-                                        "region": "$.region",
-                                        "detail": "$.detail",
-                                        "version": "$.version",
-                                        "resources": "$.resources",
-                                        "id": "$.id",
-                                    },
-                                    "InputTemplate": input_template,
-                                },
+                                "InputTransformer": self.get_schedule_input_transformer(kwargs),
                             }
                         ],
                     )
@@ -3889,6 +3880,72 @@ class Zappa:
                     logger.info(f"Dryrun for creating {svc} event schedule for {function}!!")
             else:
                 logger.error(f"Could not create event {rule_name} - Please define either an expression or an event source")
+
+    @staticmethod
+    def get_schedule_input_transformer(kwargs):
+        """
+        The target input of a scheduled rule: the original event values plus the event's kwargs.
+        """
+        input_template = (
+            '{"time": <time>, '
+            '"detail-type": <detail-type>, '
+            '"source": <source>,'
+            '"account": <account>, '
+            '"region": <region>,'
+            '"detail": <detail>, '
+            '"version": <version>,'
+            '"resources": <resources>,'
+            '"id": <id>,'
+            '"kwargs": %s'
+            "}" % json.dumps(kwargs)
+        )
+        return {
+            "InputPathsMap": {
+                "time": "$.time",
+                "detail-type": "$.detail-type",
+                "source": "$.source",
+                "account": "$.account",
+                "region": "$.region",
+                "detail": "$.detail",
+                "version": "$.version",
+                "resources": "$.resources",
+                "id": "$.id",
+            },
+            "InputTemplate": input_template,
+        }
+
+    def get_unchanged_schedule_rules(self, lambda_arn, lambda_name, events):
+        """
+        Returns {rule name: rule ARN} of the scheduled rules that already exist exactly as `events` asks:
+        same expression, state, description and role, a single target on this function with the same input,
+        and a policy statement that lets the rule invoke the function.
+        """
+        existing = set(self.get_event_rule_names_for_lambda(lambda_arn=lambda_arn))
+        if not existing:
+            return {}
+        allowed_arns = {self._statement_source_arn(s) for s in self._event_policy_statements(lambda_name)}
+        unchanged = {}
+        for event in events:
+            function = event["function"]
+            expressions = [event["expression"]] if event.get("expression") else event.get("expressions") or []
+            for index, expression in enumerate(expressions):
+                rule_name = self.get_scheduled_event_name(event, function, lambda_name, index)
+                if rule_name not in existing:
+                    continue
+                rule = self.events_client.describe_rule(Name=rule_name)
+                targets = self.events_client.list_targets_by_rule(Rule=rule_name)["Targets"]
+                if (
+                    rule.get("ScheduleExpression") == expression
+                    and rule.get("State") == ("ENABLED" if event.get("enabled", True) else "DISABLED")
+                    and rule.get("Description", "") == event.get("description", function)
+                    and rule.get("RoleArn") == self.credentials_arn
+                    and rule["Arn"] in allowed_arns
+                    and len(targets) == 1
+                    and targets[0]["Arn"] == lambda_arn
+                    and targets[0].get("InputTransformer") == self.get_schedule_input_transformer(event.get("kwargs", {}))
+                ):
+                    unchanged[rule_name] = rule["Arn"]
+        return unchanged
 
     def get_scheduled_event_name(self, event, function, lambda_name, index=0):
         """
@@ -3989,17 +4046,21 @@ class Zappa:
         rule_names = self.get_event_rule_names_for_lambda(lambda_arn=lambda_arn)
         return [self.events_client.describe_rule(Name=r) for r in rule_names]
 
-    def unschedule_events(self, events, lambda_arn=None, lambda_name=None, excluded_source_services=None):
+    def unschedule_events(self, events, lambda_arn=None, lambda_name=None, excluded_source_services=None, keep_rules=None):
         excluded_source_services = excluded_source_services or []
         """
         Given a list of events, unschedule these CloudWatch Events.
         'events' is a list of dictionaries, where the dict must contains the string
         of a 'function' and the string of the event 'expression', and an optional 'name' and 'description'.
+        'keep_rules' ({rule name: rule ARN}) are left in place, with their invoke permission.
         """
-        self._clear_policy(lambda_name)
+        keep_rules = keep_rules or {}
+        self._clear_policy(lambda_name, keep_source_arns=set(keep_rules.values()))
 
         rule_names = self.get_event_rule_names_for_lambda(lambda_arn=lambda_arn)
         for rule_name in rule_names:
+            if rule_name in keep_rules:
+                continue
             self.delete_rule(rule_name)
             logger.info(f"Unscheduled {rule_name}.")
 

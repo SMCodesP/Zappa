@@ -4158,6 +4158,124 @@ class TestZappa(unittest.TestCase):
         with self.assertRaises(EnvironmentError):
             zappa.get_scheduled_event_name(event, function, lambda_name, index)
 
+    def _fake_schedule_clients(self, zappa, lambda_arn):
+        """In-memory EventBridge and Lambda policy, enough for schedule_events/unschedule_events."""
+        rules, statements = {}, []
+        events_client, lambda_client = mock.MagicMock(), mock.MagicMock()
+
+        def put_rule(Name, **kwargs):
+            rules[Name] = dict(kwargs, Name=Name, Arn=f"arn:aws:events:sa-east-1:123:rule/{Name}", Targets=[])
+            return {"RuleArn": rules[Name]["Arn"]}
+
+        def put_targets(Rule, Targets):
+            rules[Rule]["Targets"].extend(Targets)
+            return {"ResponseMetadata": {"HTTPStatusCode": 200}}
+
+        def add_permission(StatementId, Principal, SourceArn, **kwargs):
+            statements.append(
+                {
+                    "Sid": StatementId,
+                    "Principal": {"Service": Principal},
+                    "Condition": {"ArnLike": {"AWS:SourceArn": SourceArn}},
+                }
+            )
+            return {"ResponseMetadata": {"HTTPStatusCode": 201}}
+
+        def remove_permission(FunctionName, StatementId):
+            statements[:] = [s for s in statements if s["Sid"] != StatementId]
+            return {"ResponseMetadata": {"HTTPStatusCode": 204}}
+
+        events_client.put_rule.side_effect = put_rule
+        events_client.put_targets.side_effect = put_targets
+        events_client.describe_rule.side_effect = lambda Name: {k: v for k, v in rules[Name].items() if k != "Targets"}
+        events_client.list_targets_by_rule.side_effect = lambda Rule: {"Targets": list(rules[Rule]["Targets"])}
+        events_client.remove_targets.side_effect = lambda Rule, Ids: rules[Rule].update(Targets=[])
+        events_client.delete_rule.side_effect = lambda Name: rules.pop(Name)
+        events_client.list_rule_names_by_target.side_effect = lambda TargetArn: {
+            "RuleNames": [n for n, r in rules.items() if any(t["Arn"] == TargetArn for t in r["Targets"])]
+        }
+        lambda_client.add_permission.side_effect = add_permission
+        lambda_client.remove_permission.side_effect = remove_permission
+        lambda_client.get_policy.side_effect = lambda FunctionName: {
+            "ResponseMetadata": {"HTTPStatusCode": 200},
+            "Policy": json.dumps({"Statement": statements}),
+        }
+        zappa.events_client, zappa.lambda_client, zappa.sts_client = events_client, lambda_client, mock.MagicMock()
+        zappa.credentials_arn = "arn:aws:iam::123:role/zappa"
+        return rules, statements
+
+    def test_schedule_events_keeps_unchanged_rules(self):
+        zappa = Zappa()
+        # long enough that every rule name falls back to the hashed lambda name
+        lambda_name = "a-very-long-lambda-function-name-for-hashing-production"
+        lambda_arn = f"arn:aws:lambda:sa-east-1:123:function:{lambda_name}"
+        rules, statements = self._fake_schedule_clients(zappa, lambda_arn)
+        keep_warm = {
+            "name": "zappa-keep-warm",
+            "function": "handler.keep_warm_callback",
+            "expression": "rate(4 minutes)",
+            "description": f"Zappa Keep Warm - {lambda_name}",
+        }
+        renew = {"function": "app.renew", "expression": "rate(1 day)", "kwargs": {"dry": False}}
+        remind = {"function": "app.remind", "expressions": ["cron(0 12 * * ? *)", "cron(0 18 * * ? *)"]}
+        gone = {"function": "app.gone", "expression": "rate(1 hour)"}
+
+        zappa.schedule_events(lambda_arn, lambda_name, [keep_warm, renew, remind, gone])
+        self.assertEqual(len(rules), 5)
+        hashed = zappa.get_scheduled_event_name(keep_warm, keep_warm["function"], lambda_name)
+        self.assertTrue(hashed.startswith(zappa.get_hashed_lambda_name(lambda_name)[:10]))
+        targets = {name: rule["Targets"][0]["Id"] for name, rule in rules.items()}
+        sids = {s["Sid"] for s in statements}
+
+        # same settings: nothing is deleted or created, so no rate() rule fires again
+        zappa.events_client.put_rule.reset_mock()
+        zappa.schedule_events(lambda_arn, lambda_name, [keep_warm, renew, remind, gone])
+        zappa.events_client.put_rule.assert_not_called()
+        zappa.events_client.delete_rule.assert_not_called()
+        self.assertEqual({name: rule["Targets"][0]["Id"] for name, rule in rules.items()}, targets)
+        self.assertEqual({s["Sid"] for s in statements}, sids)
+
+        # renew changes its kwargs, remind changes its 2nd expression, gone leaves, new arrives
+        renew_changed = dict(renew, kwargs={"dry": True})
+        remind_changed = dict(remind, expressions=["cron(0 12 * * ? *)", "cron(0 20 * * ? *)"])
+        new = {"function": "app.new", "expression": "rate(2 hours)"}
+        zappa.schedule_events(lambda_arn, lambda_name, [keep_warm, renew_changed, remind_changed, new])
+        name = partial(zappa.get_scheduled_event_name, lambda_name=lambda_name)
+        self.assertEqual(
+            set(rules),
+            {
+                name(keep_warm, keep_warm["function"]),
+                name(renew, "app.renew"),
+                name(remind, "app.remind"),
+                name(remind, "app.remind", index=1),
+                name(new, "app.new"),
+            },
+        )
+        kept = [name(keep_warm, keep_warm["function"]), name(remind, "app.remind")]
+        for rule_name in kept:
+            self.assertEqual(rules[rule_name]["Targets"][0]["Id"], targets[rule_name])
+        self.assertNotEqual(rules[name(renew, "app.renew")]["Targets"][0]["Id"], targets[name(renew, "app.renew")])
+        self.assertIn(
+            '"kwargs": {"dry": true}', rules[name(renew, "app.renew")]["Targets"][0]["InputTransformer"]["InputTemplate"]
+        )
+        self.assertEqual(rules[name(remind, "app.remind", index=1)]["ScheduleExpression"], "cron(0 20 * * ? *)")
+        # one invoke permission per rule, the kept ones untouched
+        self.assertEqual(sorted(zappa._statement_source_arn(s) for s in statements), sorted(r["Arn"] for r in rules.values()))
+        self.assertTrue(
+            {s["Sid"] for s in statements if zappa._statement_source_arn(s) in [rules[k]["Arn"] for k in kept]} <= sids
+        )
+
+        # a rule that lost its permission is recreated
+        statements[:] = [s for s in statements if zappa._statement_source_arn(s) != rules[kept[0]]["Arn"]]
+        zappa.schedule_events(lambda_arn, lambda_name, [keep_warm, renew_changed, remind_changed, new])
+        self.assertNotEqual(rules[kept[0]]["Targets"][0]["Id"], targets[kept[0]])
+        self.assertIn(rules[kept[0]]["Arn"], [zappa._statement_source_arn(s) for s in statements])
+
+        # unschedule still removes everything
+        zappa.unschedule_events([keep_warm, renew_changed, remind_changed, new], lambda_arn, lambda_name)
+        self.assertEqual(rules, {})
+        self.assertEqual(statements, [])
+
     def test_shameless(self):
         shamelessly_promote()
 
